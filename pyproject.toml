@@ -12,8 +12,8 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
-pythonpath = [".", "tests"]
+testpaths = ["tests/integration"]
+pythonpath = [".", "tests/integration"]
 addopts = "-ra -v"
 # 每个测试默认 10s 超时（需 pytest-timeout，可选）
 # timeout = 10

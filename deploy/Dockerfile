@@ -2,7 +2,10 @@ FROM debian:bookworm-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends cmake g++ ninja-build libssl-dev
 WORKDIR /src
 COPY CMakeLists.txt .
-COPY cpp/ cpp/
+COPY include/ include/
+COPY src/ src/
+COPY apps/ apps/
+COPY benchmarks/ benchmarks/
 RUN cmake -S . -B out -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF && cmake --build out -j 2
 
 FROM python:3.12-slim-bookworm

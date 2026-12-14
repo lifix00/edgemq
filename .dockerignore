@@ -1,7 +1,14 @@
 **
 !CMakeLists.txt
-!cpp/
-!cpp/**
+!include/
+!include/**
+!src/
+!src/**
+!apps/
+!apps/**
+!benchmarks/
+!benchmarks/CMakeLists.txt
+!benchmarks/*.cpp
 !ems/
 !ems/*.py
 !ems/grafana.json

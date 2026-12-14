@@ -1,0 +1,20 @@
+find_package(GTest 1.12 QUIET)
+if(NOT GTest_FOUND)
+    include(FetchContent)
+    if(POLICY CMP0135)
+        cmake_policy(SET CMP0135 NEW)
+    endif()
+    set(BUILD_GMOCK OFF CACHE BOOL "Build GoogleMock")
+    set(INSTALL_GTEST OFF CACHE BOOL "Install GoogleTest")
+    FetchContent_Declare(googletest
+        URL https://github.com/google/googletest/archive/03597a01ee50ed33e9dfd640b249b4be3799d395.zip)
+    FetchContent_MakeAvailable(googletest)
+endif()
+
+include(GoogleTest)
+add_executable(broker_tests
+    reactor_test.cpp socket_test.cpp broker_test.cpp codec_test.cpp)
+target_link_libraries(broker_tests PRIVATE ems_gateway GTest::gtest_main)
+target_compile_options(broker_tests PRIVATE -Wall -Wextra -Wpedantic)
+set_target_properties(broker_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+gtest_discover_tests(broker_tests PROPERTIES TIMEOUT 10)
