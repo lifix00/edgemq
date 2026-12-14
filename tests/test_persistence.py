@@ -5,11 +5,16 @@ import socket
 import struct
 import subprocess
 import time
+import os
 from pathlib import Path
 
 from mqtt_client import MQTTClient
 
-BROKER_BIN = Path(__file__).resolve().parent.parent / "mqtt-broker"
+DEFAULT_BROKER = Path(__file__).resolve().parent.parent / "build/cpp/mqtt-broker"
+BROKER_BIN = Path(os.environ.get("BROKER_BIN", DEFAULT_BROKER)).resolve()
+BROKER_CMD = [str(BROKER_BIN)]
+if "BROKER_IO_THREADS" in os.environ:
+    BROKER_CMD.extend(["--io-threads", os.environ["BROKER_IO_THREADS"]])
 
 
 def _free_port() -> int:
@@ -47,7 +52,7 @@ class RestartableBroker:
         self.log = open(self.state_path.with_suffix(".log"), "a")
         self.proc = subprocess.Popen(
             [
-                str(BROKER_BIN),
+                *BROKER_CMD,
                 "--port",
                 str(self.port),
                 "--state-file",

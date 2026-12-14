@@ -1,0 +1,102 @@
+name: edgemq-lab
+x-app: &app
+  image: edgemq-lab:local
+  pull_policy: never
+  restart: unless-stopped
+x-db: &db
+  MYSQL_DATABASE: ems
+  MYSQL_USER: edgemq
+  MYSQL_PASSWORD: ${MYSQL_PASSWORD:?run deploy/lab.sh up}
+x-influx: &influx
+  INFLUX_URL: http://influx:8086
+  INFLUX_ORG: edgemq
+  INFLUX_BUCKET: ems
+  INFLUX_TOKEN: ${INFLUX_TOKEN:?run deploy/lab.sh up}
+services:
+  broker:
+    <<: *app
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: ["mqtt-broker","--io-threads","2","--state-file","/data/broker.state"]
+    volumes: ["broker:/data"]
+  station:
+    <<: *app
+    command: ["python","simulator.py","--bind","0.0.0.0","--cycle"]
+  gateway:
+    <<: *app
+    depends_on: [station, broker]
+    command: ["python","-c","import os,socket; os.execlp('ems-gateway','ems-gateway',socket.gethostbyname('station'),'1502',socket.gethostbyname('broker'),'1883')"]
+  monitor:
+    <<: *app
+    depends_on: [broker]
+    command: ["python","monitor.py","monitor","--host","broker","--db","/data/ems.sqlite"]
+    volumes: ["samples:/data"]
+  mysql:
+    image: mysql:8.4
+    environment:
+      <<: *db
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?required}
+    volumes: ["mysql:/var/lib/mysql"]
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_PASSWORD mysql -h 127.0.0.1 -u$$MYSQL_USER -Dems -e 'SELECT 1'"]
+      interval: 5s
+      retries: 36
+  influx:
+    image: influxdb:2.7
+    environment:
+      DOCKER_INFLUXDB_INIT_MODE: setup
+      DOCKER_INFLUXDB_INIT_USERNAME: edgemq
+      DOCKER_INFLUXDB_INIT_PASSWORD: ${INFLUX_PASSWORD:?required}
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: ${INFLUX_TOKEN:?required}
+      DOCKER_INFLUXDB_INIT_ORG: edgemq
+      DOCKER_INFLUXDB_INIT_BUCKET: ems
+    volumes: ["influx:/var/lib/influxdb2"]
+    healthcheck:
+      test: ["CMD","influx","ping"]
+      interval: 5s
+      retries: 36
+  mysql-sync:
+    <<: *app
+    depends_on:
+      mysql: {condition: service_healthy}
+    command: ["python","sync.py","mysql"]
+    volumes: ["samples:/data"]
+    environment:
+      <<: *db
+      MYSQL_HOST: mysql
+  influx-sync:
+    <<: *app
+    depends_on:
+      influx: {condition: service_healthy}
+    command: ["python","sync.py","influx"]
+    volumes: ["samples:/data"]
+    environment: *influx
+  grafana:
+    image: grafana/grafana:11.6.0
+    depends_on: [influx]
+    ports: ["127.0.0.1:33080:3000"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?required}
+      INFLUX_TOKEN: ${INFLUX_TOKEN:?required}
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - grafana:/var/lib/grafana
+      - ./datasource.yaml:/etc/grafana/provisioning/datasources/ems.yaml:ro
+      - ./provider.yaml:/etc/grafana/provisioning/dashboards/ems.yaml:ro
+      - ../build/ems-dashboard:/var/lib/ems:ro
+  verify:
+    image: edgemq-lab:local
+    pull_policy: never
+    profiles: [check]
+    command: ["python","verify.py"]
+    environment:
+      <<: [*db, *influx]
+      MYSQL_HOST: mysql
+      GRAFANA_PASSWORD: ${GRAFANA_PASSWORD:?required}
+volumes:
+  broker:
+  samples:
+  mysql:
+  influx:
+  grafana:

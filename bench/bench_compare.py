@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_BROKER = ROOT / "mqtt-broker"
+DEFAULT_BROKER = ROOT / "build/cpp/mqtt-broker"
 PAYLOAD = b"x" * 64
 TOPIC = "bench/one"
 FANOUT_TOPIC = "bench/fanout"

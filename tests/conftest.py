@@ -1,13 +1,18 @@
 """共享 fixture：启动/停止 broker 进程，随机端口"""
 
 import socket
+import os
 from pathlib import Path
 import pytest
 import time
 import subprocess
 import signal
 
-BROKER_BIN = Path(__file__).resolve().parent.parent / "mqtt-broker"
+DEFAULT_BROKER = Path(__file__).resolve().parent.parent / "build/cpp/mqtt-broker"
+BROKER_BIN = Path(os.environ.get("BROKER_BIN", DEFAULT_BROKER)).resolve()
+BROKER_CMD = [str(BROKER_BIN)]
+if "BROKER_IO_THREADS" in os.environ:
+    BROKER_CMD.extend(["--io-threads", os.environ["BROKER_IO_THREADS"]])
 
 
 def _free_port() -> int:
@@ -42,7 +47,7 @@ def broker_port(tmp_path):
     log_write_f = open(log_path, "w")
     state_path = tmp_path / "broker.state"
     proc = subprocess.Popen(
-        [str(BROKER_BIN), "--port", str(port), "--state-file", str(state_path)],
+        [*BROKER_CMD, "--port", str(port), "--state-file", str(state_path)],
         stdout=log_write_f,
         stderr=subprocess.STDOUT,
         text=True,
@@ -80,7 +85,7 @@ def broker_factory(tmp_path):
         log_f = open(log_path, "w")
         proc = subprocess.Popen(
             [
-                str(BROKER_BIN),
+                *BROKER_CMD,
                 "--port",
                 str(port),
                 "--state-file",

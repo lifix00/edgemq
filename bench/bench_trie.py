@@ -101,7 +101,7 @@ def run(broker: Path, n_subs: int, n_msgs: int) -> tuple[float, float]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--broker", type=Path, default=ROOT / "mqtt-broker")
+    parser.add_argument("--broker", type=Path, default=ROOT / "build/cpp/mqtt-broker")
     parser.add_argument("--subscriptions", type=int, default=20000)
     parser.add_argument("--messages", type=int, default=2000)
     args = parser.parse_args()

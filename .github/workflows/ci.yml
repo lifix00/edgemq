@@ -5,34 +5,65 @@ on:
   pull_request:
 
 jobs:
-  test:
+  cpp20:
+    strategy:
+      matrix:
+        io_threads: [0, 2]
+    env:
+      BROKER_IO_THREADS: ${{ matrix.io_threads }}
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-
-      - name: Install build and test dependencies
-        run: |
+      - run: |
           sudo apt-get update
-          sudo apt-get install -y libssl-dev openssl
-          python -m pip install --upgrade pip pytest
-
-      - name: Build broker
-        run: make
-
-      - name: Run tests
-        run: python -m pytest tests/ -q
-
-      - name: Build with ASan/UBSan
+          sudo apt-get install -y libssl-dev openssl ninja-build libgtest-dev libbenchmark-dev
+          python -m pip install pytest
+      - run: |
+          cmake -S . -B build/cpp -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DEDGEMQ_BENCHMARKS=ON
+          cmake --build build/cpp
+          ctest --test-dir build/cpp --output-on-failure
+          ./build/cpp/broker_bench --benchmark_filter=MatchTopic/100$
+      - name: Run MQTT integration suite against the C++ broker
         run: |
-          make clean
-          make CFLAGS='-Wall -Wextra -g -O1 -std=c11 -D_GNU_SOURCE -fsanitize=address,undefined -fno-omit-frame-pointer' LDFLAGS='-fsanitize=address,undefined'
+          python -m unittest ems.test_monitor
+          export EMS_GATEWAY="$PWD/build/cpp/ems-gateway"
+          export BROKER_BIN="$PWD/build/cpp/mqtt-broker"
+          test -x "$BROKER_BIN"
+          python -m pytest tests/ -q
 
-      - name: Run tests under ASan/UBSan
-        env:
-          ASAN_OPTIONS: detect_leaks=0
-        run: python -m pytest tests/ -q
+  sanitizers:
+    runs-on: ubuntu-latest
+    env:
+      ASAN_OPTIONS: detect_leaks=0
+      BROKER_BIN: ${{ github.workspace }}/build/san/mqtt-broker
+      EMS_GATEWAY: ${{ github.workspace }}/build/san/ems-gateway
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev openssl ninja-build libgtest-dev
+          python -m pip install pytest
+      - run: |
+          cmake -S . -B build/san -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          cmake --build build/san
+          ctest --test-dir build/san --output-on-failure
+          python -m pytest tests/ -q
+
+  ems-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test simulator, gateway, broker, MySQL, InfluxDB and Grafana
+        run: sh deploy/lab.sh up
+      - name: Verify MySQL outage recovery
+        run: python3 deploy/recovery.py
+      - name: Stop the isolated integration stack
+        if: always()
+        run: sh deploy/lab.sh down

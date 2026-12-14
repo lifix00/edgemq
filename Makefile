@@ -1,24 +1,13 @@
-CC      = gcc
-CFLAGS  = -Wall -Wextra -g -O0 -std=c11 -D_GNU_SOURCE -pthread
-LDFLAGS =
-LDLIBS  = -lssl -lcrypto -pthread
+.PHONY: all clean test
 
-SRCS    = $(wildcard src/*.c)
-OBJS    = $(SRCS:.c=.o)
-TARGET  = mqtt-broker
-
-all: $(TARGET)
-
-$(TARGET): $(OBJS)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LDLIBS)
-
-%.o: %.c
-	$(CC) $(CFLAGS) -c -o $@ $<
+all:
+	cmake -S . -B build/cpp -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+	cmake --build build/cpp
 
 clean:
-	rm -f $(OBJS) $(TARGET)
+	if test -f build/cpp/CMakeCache.txt; then cmake --build build/cpp --target clean; fi
 
-test:
-	uv run pytest tests/ -v
-
-.PHONY: all clean
+test: all
+	ctest --test-dir build/cpp --output-on-failure
+	uv run --locked python -m unittest ems.test_monitor deploy.test_recovery
+	uv run --locked python -m pytest tests/ -q

@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_BROKER = ROOT / "mqtt-broker"
+DEFAULT_BROKER = ROOT / "build/cpp/mqtt-broker"
 DEFAULT_TOOL = Path("/home/lifix/go/bin/mqtt-benchmark")
 
 

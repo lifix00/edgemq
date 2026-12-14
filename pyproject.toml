@@ -1,17 +1,10 @@
 [project]
 name = "mqtt-broker"
 version = "0.1.0"
-description = "Add your description here"
+description = "Integration tests and tooling for the C++20 MQTT broker"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = []
-
-[project.scripts]
-mqtt-broker = "mqtt_broker:main"
-
-[build-system]
-requires = ["uv_build>=0.13.7,<0.14.0"]
-build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
@@ -20,7 +13,7 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["tests"]
+pythonpath = [".", "tests"]
 addopts = "-ra -v"
 # 每个测试默认 10s 超时（需 pytest-timeout，可选）
 # timeout = 10

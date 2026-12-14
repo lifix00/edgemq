@@ -9,7 +9,7 @@ wheels/
 # Virtual environments
 .venv
 
-# C build artifacts
+# Native build artifacts
 *.o
 mqtt-broker
 
@@ -19,3 +19,8 @@ mqtt-broker.state*
 # Local Markdown notes; publish only the root README
 *.md
 !/README.md
+
+# Local EMS deployment credentials and measurements
+/deploy/.env
+/deploy/.env.*
+/ems.sqlite*
