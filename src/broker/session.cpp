@@ -56,8 +56,12 @@ session_t *SessionManager::find(const char *client_id) const {
 session_t *session_find(const char *client_id) { return brokerState().sessions.find(client_id); }
 
 void session_touch(session_t *s) {
-    if (s)
-        s->last_active_seq = ++brokerState().sessions.sequence;
+    if (!s)
+        return;
+    s->last_active_seq = ++brokerState().sessions.sequence;
+    // clean session 不进入快照。持久会话离线时也要保存过期时间的起点。
+    if (!s->clean_session)
+        persistence_save();
 }
 
 int session_persistent_count(void) {
@@ -111,12 +115,11 @@ session_t *session_create(const char *client_id, uint8_t clean_session,
     s->clean_session = clean_session;
     s->keep_alive = keep_alive;
     s->next_packet_id = 1;
-    s->last_active_seq = ++brokerState().sessions.sequence;
+    session_touch(s);
 
     unsigned b = session_hash(s->client_id);
     s->hash_next = brokerState().sessions.buckets[b];
     brokerState().sessions.buckets[b] = s;
-    persistence_save();
     return s;
 }
 
@@ -126,7 +129,6 @@ void session_attach(session_t *s, connection_t *c) {
     c->state = CONN_STATE_CONNECTED;
     s->offline_since_ms = 0;
     session_touch(s);
-    persistence_save();
 }
 
 void session_mark_offline(session_t *s) {
@@ -165,8 +167,9 @@ void session_destroy(session_t *s) {
         }
         pp = &(*pp)->hash_next;
     }
+    if (!s->clean_session)
+        persistence_save();
     delete s;
-    persistence_save();
 }
 
 session_t *SessionManager::first(void) const {
@@ -228,7 +231,7 @@ void session_expire_offline(uint64_t now_ms) {
 // ==== packet id / inflight ====
 
 uint16_t session_alloc_packet_id(session_t *s) {
-    if (s->inflight_count >= MAX_INFLIGHT)
+    if (s->inflight.size() >= MAX_INFLIGHT)
         return 0;
 
     // packet id 1..65535 循环，跳过仍被 inflight 占用的编号
@@ -246,11 +249,7 @@ uint16_t session_alloc_packet_id(session_t *s) {
 }
 
 inflight_entry_t *session_inflight_find(session_t *s, uint16_t packet_id) {
-    for (int i = 0; i < MAX_INFLIGHT; i++) {
-        if (s->inflight[i].in_use && s->inflight[i].packet_id == packet_id)
-            return &s->inflight[i];
-    }
-    return nullptr;
+    return s->inflight.find(packet_id);
 }
 
 inflight_entry_t *session_inflight_add(session_t *s, uint16_t packet_id,
@@ -258,23 +257,13 @@ inflight_entry_t *session_inflight_add(session_t *s, uint16_t packet_id,
                                        const char *topic, size_t topic_len,
                                        const uint8_t *payload,
                                        size_t payload_len) {
-    if (s->inflight_count >= MAX_INFLIGHT)
-        return nullptr;
-
-    inflight_entry_t *slot = nullptr;
-    for (int i = 0; i < MAX_INFLIGHT; i++) {
-        if (!s->inflight[i].in_use) {
-            slot = &s->inflight[i];
-            break;
-        }
-    }
+    auto *slot = s->inflight.insert(packet_id);
     if (!slot)
         return nullptr;
-
-    if (!slot->copy_message(topic, topic_len, payload, payload_len))
+    if (!slot->copy_message(topic, topic_len, payload, payload_len)) {
+        s->inflight.erase(packet_id);
         return nullptr;
-    slot->packet_id = packet_id;
-    slot->in_use = 1;
+    }
     slot->qos = qos;
     // QoS1 等 PUBACK；QoS2 先等 PUBREC，收到 PUBREC 后转 WAIT_PUBCOMP。
     slot->state = (qos == 2) ? INFLIGHT_WAIT_PUBREC : INFLIGHT_WAIT_PUBACK;
@@ -282,91 +271,52 @@ inflight_entry_t *session_inflight_add(session_t *s, uint16_t packet_id,
     slot->last_sent_ms = connection_now_ms();
     slot->first_sent_ms = slot->last_sent_ms;
     slot->retry_count = 0;
-    s->inflight_count++;
     session_touch(s);
-    persistence_save();
     return slot;
 }
 
 int session_inflight_remove(session_t *s, uint16_t packet_id) {
-    inflight_entry_t *e = session_inflight_find(s, packet_id);
-    if (!e)
+    if (!s->inflight.erase(packet_id))
         return 0;
-
-    *e = {};
-    s->inflight_count--;
     session_touch(s);
-    persistence_save();
     return 1;
 }
 
 void session_inflight_clear(session_t *s) {
-    for (int i = 0; i < MAX_INFLIGHT; i++) {
-        if (s->inflight[i].in_use) {
-            s->inflight[i] = {};
-        }
-    }
-    s->inflight_count = 0;
+    s->inflight.clear();
 }
 
 // ==== 入站 QoS2 ====
 
 incoming_qos2_entry_t *session_incoming_qos2_find(session_t *s,
                                                   uint16_t packet_id) {
-    for (int i = 0; i < MAX_INCOMING_QOS2; i++) {
-        if (s->incoming_qos2[i].in_use &&
-            s->incoming_qos2[i].packet_id == packet_id)
-            return &s->incoming_qos2[i];
-    }
-    return nullptr;
+    return s->incoming_qos2.find(packet_id);
 }
 
 incoming_qos2_entry_t *session_incoming_qos2_add(
     session_t *s, uint16_t packet_id, uint8_t retain, const char *topic,
     size_t topic_len, const uint8_t *payload, size_t payload_len) {
-    if (s->incoming_qos2_count >= MAX_INCOMING_QOS2)
-        return nullptr;
-
-    incoming_qos2_entry_t *slot = nullptr;
-    for (int i = 0; i < MAX_INCOMING_QOS2; i++) {
-        if (!s->incoming_qos2[i].in_use) {
-            slot = &s->incoming_qos2[i];
-            break;
-        }
-    }
+    auto *slot = s->incoming_qos2.insert(packet_id);
     if (!slot)
         return nullptr;
-
-    if (!slot->copy_message(topic, topic_len, payload, payload_len))
+    if (!slot->copy_message(topic, topic_len, payload, payload_len)) {
+        s->incoming_qos2.erase(packet_id);
         return nullptr;
-    slot->packet_id = packet_id;
-    slot->in_use = 1;
+    }
     slot->retain = retain;
-    s->incoming_qos2_count++;
     session_touch(s);
-    persistence_save();
     return slot;
 }
 
 int session_incoming_qos2_remove(session_t *s, uint16_t packet_id) {
-    incoming_qos2_entry_t *e = session_incoming_qos2_find(s, packet_id);
-    if (!e)
+    if (!s->incoming_qos2.erase(packet_id))
         return 0;
-
-    *e = {};
-    s->incoming_qos2_count--;
     session_touch(s);
-    persistence_save();
     return 1;
 }
 
 void session_incoming_qos2_clear(session_t *s) {
-    for (int i = 0; i < MAX_INCOMING_QOS2; i++) {
-        if (s->incoming_qos2[i].in_use) {
-            s->incoming_qos2[i] = {};
-        }
-    }
-    s->incoming_qos2_count = 0;
+    s->incoming_qos2.clear();
 }
 
 // ==== 离线队列 ====
@@ -396,7 +346,6 @@ int session_queue_push(session_t *s, const char *topic, size_t topic_len,
     s->queue_tail = q;
     s->queue_count++;
     session_touch(s);
-    persistence_save();
     return 0;
 }
 
@@ -415,7 +364,6 @@ void session_queue_pop(session_t *s) {
     delete q;
 
     session_touch(s);
-    persistence_save();
 }
 
 void session_queue_clear(session_t *s) {

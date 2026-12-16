@@ -5,6 +5,7 @@
 
 typedef struct {
     int io_threads;
+    bool trace_packets;
     int max_sessions;       // 持久会话上限，0 表示不限制
     int max_retained;       // retained 消息上限，0 表示不限制
     int max_subscriptions;  // 每会话订阅上限，0 表示不限制

@@ -32,6 +32,7 @@ private:
 #else
     std::unordered_map<int, Event> interests_;
     std::mutex mutex_;
+    bool changed_{true};
     std::vector<Event> owners_;
     std::vector<pollfd> pending_;
 #endif

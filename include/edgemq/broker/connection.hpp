@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "edgemq/broker/session.hpp"
+#include "edgemq/broker/state.hpp"
 
 #define INIT_READ_BUF_SIZE  4096
 #define INIT_WRITE_BUF_SIZE 4096
@@ -42,12 +42,26 @@ struct TcpConnection {
     // TLS：ssl 为 nullptr 表示明文；握手完成后才处理 MQTT
     std::unique_ptr<ssl_st, SslDeleter> ssl;
     int tls_handshake_done;
+    size_t tls_write_retry_size{}; // 重试同一段明文，不能把新追加的批次算进去
     int tls_want_write; // 握手/SSL_write 当前需要可写事件
     int tls_read_wants_write; // SSL_read 遇到重协商/KeyUpdate，需要先写
 
-    edgemq::Buffer input, output;
+    // input/output and TLS belong to the channel owner. Only EventLoop accesses
+    // the MPSC inbox. queuedBytes includes staged frames, inbox and output.
+    edgemq::Buffer input, output, inbox;
+    std::atomic<size_t> queuedBytes{};
+    std::atomic<bool> hasInbox{};
+    bool inboxQueued{};
+    bool charge(size_t bytes);
+    bool foreign() const {
+        return channel.owner && !channel.owner->isOwner() && !brokerState().draining;
+    }
+    // 仅在一次 mqtt_process 内有效，连接在事件分发完成后才回收。
+    TcpConnection *next_flush{};
+    bool flush_pending{};
     connection_read_result_t receive();
     int flush();
+    bool reserveOutput(size_t n);
     int send(const void *data, size_t n);
     uint32_t epoll_events;
 
@@ -67,8 +81,9 @@ struct TcpConnection {
     // 所有连接组成的双向链表，供定时任务（如 QoS1 重传）遍历
     TcpConnection *prev;
     TcpConnection *next;
+    TcpConnection *next_dead{};
 
-    int dead;          // 已被新连接接管，等本轮事件处理完再回收
+    std::atomic<bool> dead{};          // 已被新连接接管，等本轮事件处理完再回收
     int want_close;    // flush完再关闭
 };
 
@@ -88,7 +103,7 @@ void connection_clear_will(connection_t *c);
 // 标记连接立即关闭：不再 flush，等本批事件处理完后由 connection_reap_dead 回收
 void connection_mark_dead(connection_t *c);
 
-// 回收本轮被标记 dead 的连接（必须在处理完一次 epoll 事件数组后调用）
+// 独占路由锁时回收失效连接。单 Reactor 必须先处理完本轮事件数组。
 void connection_reap_dead(void);
 
 // 检查 Keep Alive 超时，超时的连接标记为 dead，等待统一回收

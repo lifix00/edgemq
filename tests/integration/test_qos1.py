@@ -1,5 +1,7 @@
 """QoS 1 PUBLISH: 入站 PUBACK、出站 QoS1、DUP 重传。"""
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 import time
 
 from mqtt_client import MQTTClient
@@ -185,3 +187,46 @@ def test_pub_qos0_still_works(broker_port):
     finally:
         sub.close()
         pub.close()
+
+
+def test_concurrent_publishers_share_one_inflight_table(broker_port):
+    """同一订阅者接收本地和跨线程投递，每个来源有序，未确认的 PID 不能重复。"""
+    count = 64
+    sub = MQTTClient(port=broker_port, client_id="fan-in")
+    pubs = [MQTTClient(port=broker_port, client_id=f"source-{i}") for i in range(4)]
+    start = Barrier(len(pubs))
+
+    def publish(source):
+        pub = pubs[source]
+        start.wait(timeout=5)
+        mids = [pub.publish("shared", bytes([source, i]), qos=1) for i in range(count)]
+        for mid in mids:
+            pub.expect_puback(mid, timeout=3)
+
+    try:
+        sub.connect()
+        assert sub.subscribe("shared", qos=1) == (1,)
+        for pub in pubs:
+            pub.connect()
+        expected = [0] * len(pubs)
+        pending = set()
+        with ThreadPoolExecutor(max_workers=len(pubs)) as pool:
+            publishers = [pool.submit(publish, i) for i in range(len(pubs))]
+            for _ in range(len(pubs) * count):
+                topic, payload, qos, retain, mid, dup = sub.recv_publish_ex(timeout=3)
+                assert (topic, qos, retain, dup) == ("shared", 1, 0, 0)
+                source, seq = payload
+                assert seq == expected[source]
+                expected[source] += 1
+                assert mid and mid not in pending
+                pending.add(mid)
+            for future in publishers:
+                future.result()
+        assert expected == [count] * len(pubs)
+        for mid in pending:
+            sub.send_puback(mid)
+        sub.ping()
+    finally:
+        for pub in pubs:
+            pub.close()
+        sub.close()

@@ -54,7 +54,6 @@ int subscription_add(session_t *sess, const char *filter, uint8_t qos) {
             if (s->session == sess) {
                 s->qos = qos;
                 session_touch(sess);
-                persistence_save();
                 return 0;
             }
         }
@@ -106,7 +105,6 @@ int subscription_add(session_t *sess, const char *filter, uint8_t qos) {
 
     brokerState().count++;
     session_touch(sess);
-    persistence_save();
     return 0;
 }
 
@@ -159,7 +157,8 @@ void subscription_remove_all(session_t *sess) {
         delete victim;
     }
     sess->subscription_count = 0;
-    persistence_save();
+    if (!sess->clean_session)
+        persistence_save();
 }
 
 int subscription_remove(session_t *sess, const char *filter) {
@@ -183,7 +182,6 @@ int subscription_remove(session_t *sess, const char *filter) {
     detach_subscription(victim);
     delete victim;
     session_touch(sess);
-    persistence_save();
     return 1;
 }
 
@@ -283,6 +281,9 @@ int subscription_deliver_to_session(session_t *sess, const char *topic,
                                     size_t topic_len, const uint8_t *payload,
                                     size_t payload_len, uint8_t qos,
                                     uint8_t retain) {
+    // QoS 0 only reads routing state. Other deliveries mutate inflight/offline state.
+    std::unique_lock delivery(sess->deliveryMutex, std::defer_lock);
+    if (qos) delivery.lock();
     connection_t *c = sess->conn;
     // 离线（或已被接管、等待回收）的会话：QoS0 丢弃，QoS1/QoS2 持久会话入队
     if (!c || c->dead) {

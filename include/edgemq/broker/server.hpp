@@ -10,8 +10,9 @@ namespace edgemq {
 class BrokerServer {
 public:
     int run(int port, const char *state_path);
-    // Connection reclamation is deferred until all ready events are dispatched.
-    static void dispatchClient(const Poller::Event& event);
+    // Workers hold a read lock while dispatching and revalidate IDs after upgrades.
+    using RoutingRead = std::shared_lock<std::shared_mutex>;
+    static void dispatchClient(const Poller::Event& event, RoutingRead *read = nullptr);
 private:
     BrokerState state;
     std::vector<std::unique_ptr<EventLoop>> workers;

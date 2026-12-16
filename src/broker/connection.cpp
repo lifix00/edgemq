@@ -212,26 +212,36 @@ static void connection_destroy(connection_t *c) {
     metrics_connection_closed();
 }
 
+// Workers only retire the channel. Unregister and free with exclusive access,
+// after every reader of this generation has left its dispatch scope.
 void connection_mark_dead(connection_t *c) {
-    if (!c || c->dead)
+    if (!c || c->dead.exchange(true))
         return;
-    c->dead = 1;
-    if (c->channel.owner) c->channel.owner->detach(*c);
-    else reactor().remove(c->fd);
+    auto& head = brokerState().deadHead;
+    c->next_dead = head.load(std::memory_order_relaxed);
+    while (!head.compare_exchange_weak(c->next_dead, c, std::memory_order_release,
+                                       std::memory_order_relaxed)) {}
 }
 
-// 处理完一批 epoll 事件后，统一回收所有 dead 连接。
-// 这样即使同一批 events[] 里还有该连接的后续事件，也不会访问已释放内存。
 void connection_reap_dead(void) {
-    connection_t *c = brokerState().connections;
-    while (c) {
-        connection_t *next = c->next;
-        if (c->dead)
+    auto& head = brokerState().deadHead;
+    while (auto *list = head.exchange(nullptr, std::memory_order_acquire)) {
+        connection_t *fifo = nullptr;
+        while (list) {
+            auto *next = list->next_dead;
+            list->next_dead = fifo;
+            fifo = list;
+            list = next;
+        }
+        while (fifo) {
+            auto *c = fifo;
+            fifo = c->next_dead;
+            if (c->channel.owner) c->channel.owner->detach(*c);
+            else reactor().remove(c->fd);
             connection_destroy(c);
-        c = next;
+        }
     }
 }
-
 
 void connection_check_keepalive(uint64_t now_ms) {
     for (connection_t *c = brokerState().connections; c; c = c->next) {
@@ -365,6 +375,8 @@ int connection_get_fd(connection_t *c) { return c->fd; }
 // 如果写缓冲区中无未发送的数据，要修改注册这个连接绑定Poller::Read，就算可以发数据也不要通知。
 void connection_update_events(connection_t *c) {
     uint32_t ev = Poller::Read;
+    if (c->want_close && !c->ssl && c->output.size())
+        ev = 0; // 排空期间不再接收新的明文报文
     if (c->output.size() || c->tls_want_write) {
         ev |= Poller::Write; // 写缓冲未清空，或 TLS 握手/写入需要可写事件
     }
@@ -384,10 +396,7 @@ void connection_update_events(connection_t *c) {
 // 尽量把 wbuf 里未发数据写完
 int TcpConnection::flush() {
     if (dead) return -1;
-    if (channel.owner && !brokerState().draining && !channel.owner->isOwner()) {
-        connection_update_events(this);
-        return dead ? -1 : 0;
-    }
+    if (foreign()) return -1;
     auto *c = this;
     if (c->ssl && !c->tls_handshake_done) {
         if (connection_tls_handshake(c) < 0)
@@ -400,9 +409,12 @@ int TcpConnection::flush() {
         ssize_t n;
         if (c->ssl) {
             ERR_clear_error();
+            if (!c->tls_write_retry_size)
+                c->tls_write_retry_size = c->output.size();
             int r = SSL_write(c->ssl.get(), c->output.data(),
-                              (int)(c->output.size()));
+                              static_cast<int>(c->tls_write_retry_size));
             if (r > 0) {
+                c->tls_write_retry_size = 0;
                 n = r;
                 c->tls_want_write = 0;
             } else {
@@ -442,6 +454,7 @@ int TcpConnection::flush() {
         }
 
         c->output.consume(n);
+        if (channel.owner) queuedBytes.fetch_sub(n, std::memory_order_relaxed);
         metrics_bytes_out((size_t)n);
     }
 
@@ -452,11 +465,39 @@ int TcpConnection::flush() {
     return 0;
 }
 
-// 上层调用的函数接口，先缓冲，再尝试发
-int TcpConnection::send(const void *data, size_t n) {
-    if (!output.append(data, n, g_config.max_write_buffer)) {
-        fprintf(stderr, "fd=%d write buffer limit exceeded, closing\n", fd);
-        return -1;
+bool TcpConnection::charge(size_t n) {
+    const size_t limit = g_config.max_write_buffer;
+    auto used = queuedBytes.load(std::memory_order_relaxed);
+    do {
+        if (n > limit || used > limit - n) return false;
+    } while (!queuedBytes.compare_exchange_weak(used, used + n, std::memory_order_relaxed));
+    return true;
+}
+
+bool TcpConnection::reserveOutput(size_t n) {
+    const size_t limit = g_config.max_write_buffer;
+    if (dead || n > limit || foreign())
+        return false;
+    if (channel.owner) {
+        // Do not let a local delivery overtake already posted messages.
+        if (hasInbox.load(std::memory_order_acquire) && !channel.owner->collect(*this))
+            return false;
+        if (!charge(n) && (flush() < 0 || !charge(n)))
+            return false;
+        if (output.reserveTail(n, limit)) return true;
+        queuedBytes.fetch_sub(n, std::memory_order_relaxed);
+        return false;
     }
+    if (output.size() > limit - n && flush() < 0)
+        return false;
+    return output.reserveTail(n, limit);
+}
+
+int TcpConnection::send(const void *data, size_t n) {
+    if (!reserveOutput(n))
+        return -1;
+    if (n)
+        memcpy(output.tail(), data, n);
+    output.commit(n);
     return flush();
 }

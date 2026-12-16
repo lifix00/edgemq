@@ -27,17 +27,25 @@ Poller::Poller() = default;
 Poller::~Poller() = default;
 bool Poller::watch(int fd, void *owner, uint32_t flags, bool) {
     std::lock_guard lock(mutex_);
+    changed_ = true;
     interests_[fd] = {static_cast<int>(flags), {owner}};
     return true;
 }
-void Poller::remove(int fd) { std::lock_guard lock(mutex_); interests_.erase(fd); }
+void Poller::remove(int fd) {
+    std::lock_guard lock(mutex_);
+    if (interests_.erase(fd)) changed_ = true;
+}
 int Poller::wait(Event *out, int capacity, int timeout) {
     std::unique_lock lock(mutex_);
-    owners_.clear();
-    pending_.clear();
-    for (auto &[fd, event] : interests_) {
-        owners_.push_back(event);
-        pending_.push_back({fd, static_cast<short>(event.events), 0});
+    // poll 只更新 revents。监听集合没变时复用本线程上一次的快照。
+    if (changed_) {
+        owners_.clear();
+        pending_.clear();
+        for (auto &[fd, event] : interests_) {
+            owners_.push_back(event);
+            pending_.push_back({fd, static_cast<short>(event.events), 0});
+        }
+        changed_ = false;
     }
     lock.unlock();
     int ready = poll(pending_.data(), pending_.size(), timeout);

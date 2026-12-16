@@ -109,7 +109,8 @@ void mqtt_publish_will(connection_t *c);
 #define MQTT_SUBACK_FAILURE 0x80
 
 
-// 解析 rbuf 中已缓冲的完整 MQTT 报文并分派；不执行 socket read
-int mqtt_process(connection_t *c);
+// 读锁下遇到需要写锁的报文时返回此值，保留该报文，待重新验证 Channel 后处理。
+inline constexpr int MQTT_NEEDS_EXCLUSIVE = 1;
+int mqtt_process(connection_t *c, bool shared = false);
 
 #endif

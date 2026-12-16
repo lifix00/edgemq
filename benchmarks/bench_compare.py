@@ -227,7 +227,8 @@ class Client:
 
 
 class BrokerProcess:
-    def __init__(self, kind: str, broker: Path, mosquitto: str):
+    def __init__(self, kind: str, broker: Path, mosquitto: str, io_threads: int = 0):
+        self.io_threads = io_threads
         self.kind = kind
         self.broker = broker
         self.mosquitto = mosquitto
@@ -243,6 +244,8 @@ class BrokerProcess:
                 "--port", str(self.port),
                 "--state-file", "",
             ]
+            if self.io_threads:
+                args.extend(["--io-threads", str(self.io_threads)])
         else:
             conf = Path(self.tmp.name) / "mosquitto.conf"
             conf.write_text(

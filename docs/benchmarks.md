@@ -23,11 +23,26 @@ cmake --build build/perf --target throughput
 ./build/perf/throughput 2>build/perf/results.csv
 ```
 
-[原始 64 组记录](../benchmarks/results/reactor-macos-arm64.csv)来自 macOS arm64 的 Release 构建。8 对生产者和消费者、每对独立主题、64 字节载荷、QoS 1 发布与 QoS 0 订阅、窗口 32。每轮预热后校验 131072 条消息的 PUBACK、交付内容和顺序。每种配置 8 轮轮换顺序，下表为中位数，单位为已交付消息/秒。
+该实验使用 Unix socketpair 和真实 MQTT 状态机。8 对发布者和订阅者分别使用独立主题，载荷 64 字节，发布 QoS 1，订阅 QoS 0，窗口 32。每个配置预热后逐字节校验 131072 条消息的 PUBACK、交付内容和顺序。每种配置运行 8 轮，轮换顺序。比较时按 placement 和 workers 分组取中位数。建连、TCP、TLS、持久化和主循环定时任务都在计时范围之外。
 
-| 分配方式 | 单 Reactor | 1 个 worker | 2 个 worker | 4 个 worker |
-| --- | ---: | ---: | ---: | ---: |
-| alternating，依次分配发布端和订阅端 | 287428 | 287007 | 576627 | 570629 |
-| paired，每对固定到同一线程 | 295055 | 296721 | 296273 | 289697 |
+- `paired` 把每对发布者和订阅者分配到同一线程。
+- `alternating` 按发布者、订阅者交替分配。只有 2 和 4 个 Worker 时才跨线程。
+- `--trace-packets` 开启逐包格式化，基准仍把 stdout 重定向到 /dev/null。对比旧版本时使用此参数可单独观察批量发送带来的收益。
 
-使用 Unix socketpair 和真实 MQTT 状态机，排除了建连、TCP、TLS、持久化及主循环定时任务。跨线程投递会在目标写缓冲中累积数据，目标线程随后批量 flush；同线程路径直接尝试写入。跨线程配置的增益可能来自写入合并，不能据此证明并行协议处理带来加速。共享状态锁仍会串行化分发。4 线程跨线程模式最低一轮仅 217139 条/秒，需在目标 Linux 环境复测。
+```sh
+./build/perf/throughput --trace-packets 2>build/perf/traced.csv
+```
+
+[早期版本记录](../benchmarks/results/reactor-macos-arm64.csv)来自同线程按字段写出的实现。当前版本按批刷新下行消息和确认包，默认关闭逐包日志。普通发布可并行查订阅树，跨线程交付通过目标 Worker 的有界队列完成。双 Worker 的 `alternating` 将所有发布者放在同一线程，`paired` 则把发布者分摊给两个线程。比较这两组结果时，需要同时考虑发布端负载分布和跨线程投递成本。
+
+## TCP 回环验证
+
+使用独立 Broker 进程和单对客户端，默认单 Reactor，可用 `--io-threads N` 指定 Worker 数，每批 32 条消息，先预热，再校验 1024 批的全部交付字节和 PUBACK。计时包含 Python 客户端收发与校验，不含报文构造、TLS、持久化和建连。脚本复用 `bench_compare.py` 的启动逻辑，在本机临时端口运行，请在隔离的测试环境执行。
+
+```sh
+cmake --build build/perf --target mqtt-broker
+python3 benchmarks/verified_tcp.py build/perf/mqtt-broker >build/perf/tcp.csv
+python3 benchmarks/verified_tcp.py --io-threads 2 build/perf/mqtt-broker >build/perf/tcp-2.csv
+```
+
+可以传入多个版本的可执行文件路径，脚本会逐轮反转顺序。例如运行 `python3 benchmarks/verified_tcp.py --rounds 6 build/before/mqtt-broker build/perf/mqtt-broker`。使用 `--window 1` 可检查低并发时的表现。

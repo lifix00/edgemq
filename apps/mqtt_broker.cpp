@@ -38,6 +38,7 @@ static void print_usage(const char *prog) {
             "  --max-inflight-retries N 最大重传次数，0 = 不限制\n"
             "  --session-expiry-ms N  离线持久会话存活时间，0 = 不限制\n"
             "  --stats-interval-ms N  定期打印统计，0 = 关闭\n"
+            "  --trace-packets        打印逐包处理日志（默认关闭）\n"
             "  --username USER        启用用户名认证\n"
             "  --password PASS        启用密码认证（需同时提供 --username）\n"
             "  --io-threads N         I/O workers (0-32, default 0)\n"
@@ -64,6 +65,8 @@ int main(int argc, char *argv[]) try {
                 fprintf(stderr, "invalid port: %d\n", port);
                 return 1;
             }
+        } else if (strcmp(argv[i], "--trace-packets") == 0) {
+            g_config.trace_packets = true;
         } else if (strcmp(argv[i], "--io-threads") == 0) {
             if (i + 1 >= argc || parse_long_option("--io-threads", argv[++i], 0, 32, &v) < 0)
                 return 1;

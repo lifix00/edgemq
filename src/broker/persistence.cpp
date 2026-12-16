@@ -195,12 +195,10 @@ static int save_sessions(FILE *f) {
                 return -1;
         }
 
-        if (write_u32(f, (uint32_t)s->inflight_count) < 0)
+        if (write_u32(f, (uint32_t)s->inflight.size()) < 0)
             return -1;
-        for (int i = 0; i < MAX_INFLIGHT; i++) {
-            inflight_entry_t *e = &s->inflight[i];
-            if (!e->in_use)
-                continue;
+        for (auto& entry : s->inflight) {
+            auto *e = &entry;
             if (write_u16(f, e->packet_id) < 0 || write_u8(f, e->qos) < 0 ||
                 write_u8(f, e->state) < 0 || write_u8(f, e->retain) < 0 ||
                 write_blob(f, e->topic.get(), e->topic_len) < 0 ||
@@ -217,12 +215,10 @@ static int save_sessions(FILE *f) {
                 return -1;
         }
 
-        if (write_u32(f, (uint32_t)s->incoming_qos2_count) < 0)
+        if (write_u32(f, (uint32_t)s->incoming_qos2.size()) < 0)
             return -1;
-        for (int i = 0; i < MAX_INCOMING_QOS2; i++) {
-            incoming_qos2_entry_t *in = &s->incoming_qos2[i];
-            if (!in->in_use)
-                continue;
+        for (auto& entry : s->incoming_qos2) {
+            auto *in = &entry;
             if (write_u16(f, in->packet_id) < 0 ||
                 write_u8(f, in->retain) < 0 ||
                 write_blob(f, in->topic.get(), in->topic_len) < 0 ||

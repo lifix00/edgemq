@@ -5,7 +5,9 @@
 #include "edgemq/broker/config.hpp"
 #include "edgemq/broker/subscription.hpp"
 #include "edgemq/broker/metrics.hpp"
+#include "edgemq/broker/mqtt.hpp"
 #include <gtest/gtest.h>
+#include <shared_mutex>
 #include <poll.h>
 #include <sys/socket.h>
 
@@ -87,6 +89,63 @@ struct TwoLoops : testing::Test {
         session_clear_all();
     }
 };
+
+TEST_F(TwoLoops, IndependentPublishAndDeliveryProgressUnderRoutingReadLock) {
+    config_defaults();
+    ASSERT_NO_FATAL_FAILURE(attach(first, sub, 's'));
+    ASSERT_NO_FATAL_FAILURE(attach(second, pub, 'p'));
+    ASSERT_NO_FATAL_FAILURE(exchangePacket(sub, {0x82,6,0,1,0,1,'a',0}, {0x90,3,0,1,0}));
+
+    // Another reader must not exclude either the publisher or the subscriber.
+    std::shared_lock reader(state.mutex);
+    ASSERT_NO_FATAL_FAILURE(exchangePacket(pub, {0x32,6,0,1,'a',0,1,'x'}, {0x40,2,0,1}));
+    ASSERT_NO_FATAL_FAILURE(exchangePacket(sub, {}, {0x30,4,0,1,'a','x'}));
+}
+
+TEST_F(TwoLoops, ForeignDeliveryIsBoundedAndDoesNotTouchTheOwnerBuffer) {
+    config_defaults();
+    ASSERT_NO_FATAL_FAILURE(attach(first, sub, 's'));
+    std::lock_guard lock(state.mutex);
+    auto *c = session_find("s")->conn;
+    g_config.max_write_buffer = 6;
+    const uint8_t value = 'x';
+    ASSERT_EQ(mqtt_send_publish_qos0(c, "a", 1, &value, 1, 0, 0), 0);
+    EXPECT_EQ(c->output.size(), 0u);
+    EXPECT_LT(mqtt_send_publish_qos0(c, "a", 1, &value, 1, 0, 0), 0);
+}
+
+TEST_F(TwoLoops, RetiredInboxCannotReachReplacementChannel) {
+    config_defaults();
+    ASSERT_NO_FATAL_FAILURE(attach(first, sub, 's'));
+    {
+        std::lock_guard lock(state.mutex);
+        auto *c = session_find("s")->conn;
+        const auto id = c->channel.id;
+        const uint8_t value = 'x';
+        ASSERT_EQ(mqtt_send_publish_qos0(c, "a", 1, &value, 1, 0, 0), 0);
+        connection_mark_dead(c);
+        connection_reap_dead();
+        EXPECT_EQ(first.lookup(id), nullptr);
+    }
+    ASSERT_NO_FATAL_FAILURE(attach(first, sub, 's'));
+    ASSERT_NO_FATAL_FAILURE(exchangePacket(sub, {0xc0,0}, {0xd0,0}));
+}
+
+TEST_F(TwoLoops, MixedQosAndControlPacketsPreserveDeliveryOrder) {
+    config_defaults();
+    ASSERT_NO_FATAL_FAILURE(attach(first, sub, 's'));
+    ASSERT_NO_FATAL_FAILURE(attach(second, pub, 'p'));
+    ASSERT_NO_FATAL_FAILURE(exchangePacket(sub, {0x82,6,0,1,0,1,'a',1}, {0x90,3,0,1,1}));
+    // A staged QoS 0 delivery precedes a session-locked QoS 1, then a
+    // retained publish forces the dispatch to revalidate the channel ID.
+    ASSERT_NO_FATAL_FAILURE(exchangePacket(pub, {
+        0x30,4,0,1,'a','x', 0x32,6,0,1,'a',0,7,'y',
+        0x33,6,0,1,'a',0,8,'z', 0xc0,0
+    }, {0x40,2,0,7, 0x40,2,0,8, 0xd0,0}));
+    ASSERT_NO_FATAL_FAILURE(exchangePacket(sub, {}, {
+        0x30,4,0,1,'a','x', 0x32,6,0,1,'a',0,1,'y', 0x32,6,0,1,'a',0,2,'z'
+    }));
+}
 
 TEST_F(TwoLoops, OrderedCrossThreadDelivery) {
     config_defaults();

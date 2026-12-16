@@ -31,6 +31,8 @@ def test_periodic_stats_include_message_counters(broker_factory):
         text = _wait_log_contains(proc.log_path, "messages_received=1")
         assert "messages_sent=1" in text
         assert "stats:" in text
+        assert "packet: type=" not in text
+        assert "PUBLISH topic=" not in text
     finally:
         c.close()
 
@@ -44,5 +46,20 @@ def test_sigusr1_dumps_stats(broker_factory):
         proc.send_signal(signal.SIGUSR1)
         text = _wait_log_contains(proc.log_path, "stats:")
         assert "conn_active=1" in text
+    finally:
+        c.close()
+
+
+def test_packet_trace_is_opt_in(broker_factory):
+    port, proc = broker_factory("--trace-packets")
+    c = MQTTClient(port=port, client_id="trace")
+    try:
+        c.connect()
+        mid = c.publish("probe", b"x", qos=1)
+        c.expect_puback(mid)
+        proc.send_signal(signal.SIGUSR1)
+        text = _wait_log_contains(proc.log_path, "messages_received=1")
+        assert "packet: type=PUBLISH" in text
+        assert "PUBLISH topic='probe'" in text
     finally:
         c.close()

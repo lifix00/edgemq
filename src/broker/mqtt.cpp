@@ -204,7 +204,74 @@ int mqtt_decode_publish(const uint8_t *body, size_t body_len, uint8_t flags,
     return 1;
 }
 
-// ==== PUBLISH 编码） ====
+namespace {
+// 同一批输入中每个目标只入链一次。跨线程目标仍由其 owner 处理可写事件。
+class OutputBatch {
+    inline static thread_local OutputBatch *active_{};
+    OutputBatch *previous_ = active_;
+    TcpConnection *head_{};
+    // Consecutive QoS 0 frames for a foreign channel use one mailbox append.
+    // Reserve the budget per frame, including bytes still staged on this stack.
+    TcpConnection *remote_{};
+    size_t used_{};
+    uint8_t bytes_[4096];
+
+    void postRemote() {
+        if (!remote_) return;
+        if (!remote_->channel.owner->postReserved(*remote_, {bytes_, used_}))
+            connection_mark_dead(remote_); // allocation failed after accepting the batch
+        remote_ = nullptr;
+        used_ = 0;
+    }
+
+public:
+    OutputBatch() { active_ = this; }
+    OutputBatch(const OutputBatch&) = delete;
+    ~OutputBatch() {
+        active_ = previous_;
+        postRemote();
+        while (head_) {
+            auto *c = head_;
+            head_ = c->next_flush;
+            c->next_flush = nullptr;
+            c->flush_pending = false;
+            if (!c->dead && c->output.size() && c->flush() < 0)
+                connection_mark_dead(c);
+        }
+    }
+
+    static uint8_t *stage(TcpConnection *c, size_t n, uint8_t qos) {
+        auto *batch = active_;
+        if (!batch) return nullptr;
+        // QoS 1/2 must enter the mailbox while the session lock is held.
+        if (batch->remote_ != c || qos || n > sizeof(batch->bytes_) - batch->used_)
+            batch->postRemote();
+        if (qos || n > sizeof(batch->bytes_)) return nullptr;
+        if (!c->charge(n)) {
+            // Post older bytes before retrying the normal, immediate path.
+            batch->postRemote();
+            return nullptr;
+        }
+        batch->remote_ = c;
+        auto *dst = batch->bytes_ + batch->used_;
+        batch->used_ += n;
+        return dst;
+    }
+
+    static int schedule(TcpConnection *c) {
+        if (!active_)
+            return c->flush();
+        if (!c->flush_pending) {
+            c->flush_pending = true;
+            c->next_flush = active_->head_;
+            active_->head_ = c;
+        }
+        return 0;
+    }
+};
+} // namespace
+
+// ==== PUBLISH 编码 ====
 static int mqtt_send_publish_packet(connection_t *c, const char *topic,
                                     size_t topic_len, const uint8_t *payload,
                                     size_t payload_len, uint8_t qos,
@@ -215,31 +282,44 @@ static int mqtt_send_publish_packet(connection_t *c, const char *topic,
                               (retain & 1));
     if (topic_len > UINT16_MAX || payload_len > codec::maxRemainingLength)
         return -1;
-    const auto header = codec::encode((MQTT_PUBLISH << 4) | flags,
-                                      2 + topic_len + payload_len + (qos ? 2 : 0));
-    if (!header || c->send(header->bytes.data(), header->size) < 0)
+    const size_t remaining = 2 + topic_len + (qos ? 2 : 0) + payload_len;
+    const auto header = codec::encode((MQTT_PUBLISH << 4) | flags, remaining);
+    if (!header)
         return -1;
 
-    // topic
-    uint8_t tlen_be[2] = {(uint8_t)(topic_len >> 8), static_cast<uint8_t>(topic_len)};
-    if (c->send(tlen_be, 2) < 0)
-        return -1;
-    if (c->send(topic, topic_len) < 0)
-        return -1;
-
-    // QoS > 0 需要 packet id
-    if (qos > 0) {
-        uint8_t pid_be[2] = {(uint8_t)(packet_id >> 8),
-                             (uint8_t)(packet_id & 0xff)};
-        if (c->send(pid_be, 2) < 0)
-            return -1;
+    const size_t total = header->size + remaining;
+    const bool remote = c->foreign();
+    auto *dst = remote ? OutputBatch::stage(c, total, qos) : nullptr;
+    if (remote && !dst) {
+        const uint8_t length[]{static_cast<uint8_t>(topic_len >> 8), static_cast<uint8_t>(topic_len)};
+        const uint8_t id[]{static_cast<uint8_t>(packet_id >> 8), static_cast<uint8_t>(packet_id)};
+        return c->channel.owner->post(*c, {
+            {header->bytes.data(), header->size}, length,
+            {reinterpret_cast<const uint8_t *>(topic), topic_len},
+            {id, qos ? 2u : 0u}, {payload, payload_len}
+        }) ? 0 : -1;
     }
 
-    // payload
-    if (payload_len > 0 && c->send(payload, payload_len) < 0) {
-        return -1;
+    // 整包预留，避免缓冲不足时留下半条 PUBLISH。
+    if (!remote) {
+        if (!c->reserveOutput(total)) return -1;
+        dst = reinterpret_cast<uint8_t *>(c->output.tail());
     }
-    return 0;
+    memcpy(dst, header->bytes.data(), header->size);
+    dst += header->size;
+    *dst++ = static_cast<uint8_t>(topic_len >> 8);
+    *dst++ = static_cast<uint8_t>(topic_len);
+    memcpy(dst, topic, topic_len);
+    dst += topic_len;
+    if (qos) {
+        *dst++ = static_cast<uint8_t>(packet_id >> 8);
+        *dst++ = static_cast<uint8_t>(packet_id);
+    }
+    if (payload_len)
+        memcpy(dst, payload, payload_len);
+    if (remote) return 0;
+    c->output.commit(total);
+    return OutputBatch::schedule(c);
 }
 
 int mqtt_send_publish_qos0(connection_t *c, const char *topic, size_t topic_len,
@@ -263,12 +343,23 @@ int mqtt_send_publish_qos2(connection_t *c, const char *topic, size_t topic_len,
                                     retain, dup, packet_id);
 }
 
-// QoS2 握手的三种 4 字节确认包：PUBREC / PUBREL / PUBCOMP
+// QoS 1/2 的四字节确认报文与下行 PUBLISH 共用同一条有序发送队列。
 static int send_pid_ack(connection_t *c, uint8_t first_byte,
                         uint16_t packet_id) {
-    uint8_t pkt[4] = {first_byte, 0x02, (uint8_t)(packet_id >> 8),
-                      (uint8_t)(packet_id & 0xff)};
-    return c->send(pkt, sizeof(pkt));
+    if (c->foreign()) {
+        const uint8_t ack[]{first_byte, 2, static_cast<uint8_t>(packet_id >> 8),
+                            static_cast<uint8_t>(packet_id)};
+        return c->channel.owner->post(*c, {ack}) ? 0 : -1;
+    }
+    if (!c->reserveOutput(4))
+        return -1;
+    auto *dst = reinterpret_cast<uint8_t *>(c->output.tail());
+    dst[0] = first_byte;
+    dst[1] = 2;
+    dst[2] = static_cast<uint8_t>(packet_id >> 8);
+    dst[3] = static_cast<uint8_t>(packet_id);
+    c->output.commit(4);
+    return OutputBatch::schedule(c);
 }
 
 static int send_pubrec(connection_t *c, uint16_t packet_id) {
@@ -346,7 +437,7 @@ static unsigned g_auto_client_seq = 0;
 // 把会话离线队列里的消息搬进 inflight 并发送
 static void session_flush_queue(session_t *s, connection_t *c) {
     while (s->queue_head) {
-        if (s->inflight_count >= MAX_INFLIGHT)
+        if (s->inflight.size() >= MAX_INFLIGHT)
             break;
 
         queued_message_t *q = s->queue_head;
@@ -360,8 +451,7 @@ static void session_flush_queue(session_t *s, connection_t *c) {
         if (!e)
             break;
 
-        // 先把“队列 -> inflight”落盘，再从网络发送。
-        // 这样即使崩溃，消息也不会既留在队列又留在 inflight（QoS2 会因此重复）。
+        // 先完成队列到 inflight 的状态转换，再从网络发送。
         session_queue_pop(s);
 
         int rc;
@@ -375,17 +465,15 @@ static void session_flush_queue(session_t *s, connection_t *c) {
                                         e->packet_id);
         }
         if (rc < 0)
-            break; // 发送失败没关系，inflight 已落盘，后续会重传
+            break; // 保留 inflight，后续重传
     }
 }
 
 // 持久会话重连：先原 packet id + DUP=1 重发未确认消息，再补发离线队列
 static void session_resume(session_t *s, connection_t *c) {
     uint64_t now = connection_now_ms();
-    for (int i = 0; i < MAX_INFLIGHT; i++) {
-        inflight_entry_t *e = &s->inflight[i];
-        if (!e->in_use)
-            continue;
+    for (auto& entry : s->inflight) {
+        auto *e = &entry;
 
         // 新连接上重新开始计算 ACK 超时和重试次数；
         // 离线期间不把旧连接上的等待时间算到新连接头上。
@@ -406,11 +494,8 @@ static void session_resume(session_t *s, connection_t *c) {
     }
 
     // 入站 QoS2：已经回过 PUBREC 但还没等到 PUBREL 的消息，重连后补发 PUBREC
-    for (int i = 0; i < MAX_INCOMING_QOS2; i++) {
-        incoming_qos2_entry_t *in = &s->incoming_qos2[i];
-        if (in->in_use)
-            send_pubrec(c, in->packet_id);
-    }
+    for (const auto& entry : s->incoming_qos2)
+        send_pubrec(c, entry.packet_id);
 
     session_flush_queue(s, c);
 }
@@ -601,8 +686,9 @@ static int handle_publish(connection_t *c, const uint8_t *body, size_t body_len,
     }
 
     metrics_message_received();
-    printf("fd=%d PUBLISH topic='%.*s' payload=%zu bytes qos=%u retain=%u\n",
-           c->fd, (int)p.topic_len, p.topic, p.payload_len, p.qos, p.retain);
+    if (g_config.trace_packets)
+        printf("fd=%d PUBLISH topic='%.*s' payload=%zu bytes qos=%u retain=%u\n",
+               c->fd, (int)p.topic_len, p.topic, p.payload_len, p.qos, p.retain);
 
     session_t *sess = c->session;
     if (!sess)
@@ -612,8 +698,9 @@ static int handle_publish(connection_t *c, const uint8_t *body, size_t body_len,
     if (p.qos == 2) {
         if (session_incoming_qos2_find(sess, p.packet_id)) {
             // 重复 PUBLISH：消息已在等 PUBREL，只重发 PUBREC
-            printf("fd=%d duplicate QoS2 PUBLISH mid=%u, resend PUBREC\n",
-                   c->fd, p.packet_id);
+            if (g_config.trace_packets)
+                printf("fd=%d duplicate QoS2 PUBLISH mid=%u, resend PUBREC\n",
+                       c->fd, p.packet_id);
             return send_pubrec(c, p.packet_id) < 0 ? -1 : 0;
         }
 
@@ -625,28 +712,26 @@ static int handle_publish(connection_t *c, const uint8_t *body, size_t body_len,
 
         if (send_pubrec(c, p.packet_id) < 0)
             return -1;
-        printf("fd=%d PUBREC sent for mid=%u (wait PUBREL)\n", c->fd,
-               p.packet_id);
+        if (g_config.trace_packets)
+            printf("fd=%d PUBREC queued for mid=%u (wait PUBREL)\n", c->fd,
+                   p.packet_id);
         return 0;
     }
 
     // QoS0 或 QoS1：先完成 retained 存储 / 离线入队 / 转发，
-    // 再回 PUBACK，确保客户端收到确认时持久化状态已经落盘。
+    // 再将 PUBACK 入队。快照由 persistence_tick 异步合并写出。
     broker_publish(p.topic, p.topic_len, p.payload, p.payload_len, p.qos,
                    p.retain);
 
     if (p.qos == 1) {
-        uint8_t puback[4] = {
-            0x40, 0x02,
-            (uint8_t)(p.packet_id >> 8),
-            (uint8_t)(p.packet_id & 0xFF)
-        };
-        if (c->send(puback, sizeof(puback)) < 0)
+        if (send_pid_ack(c, 0x40, p.packet_id) < 0)
             return -1;
-        printf("fd=%d PUBACK sent for mid=%u\n", c->fd, p.packet_id);
+        if (g_config.trace_packets)
+            printf("fd=%d PUBACK queued for mid=%u\n", c->fd, p.packet_id);
     }
 
-    printf("fd=%d PUBLISH handled (retain=%u)\n", c->fd, p.retain);
+    if (g_config.trace_packets)
+        printf("fd=%d PUBLISH handled (retain=%u)\n", c->fd, p.retain);
     return 0;
 }
 
@@ -665,19 +750,23 @@ static int handle_puback(connection_t *c, const uint8_t *body,
     }
 
     session_t *sess = c->session;
-    inflight_entry_t *e =
-        sess ? session_inflight_find(sess, packet_id) : nullptr;
+    if (!sess) return -1;
+    std::lock_guard delivery(sess->deliveryMutex);
+    inflight_entry_t *e = session_inflight_find(sess, packet_id);
 
     if (e && e->qos == 1) {
         session_inflight_remove(sess, packet_id);
-        printf("fd=%d PUBACK mid=%u, inflight=%d\n", c->fd, packet_id,
-               sess->inflight_count);
+        if (g_config.trace_packets)
+            printf("fd=%d PUBACK mid=%u, inflight=%zu\n", c->fd, packet_id,
+                   sess->inflight.size());
         session_flush_queue(sess, c);
     } else if (e) {
-        printf("fd=%d PUBACK mid=%u for QoS2 message, ignored\n", c->fd,
-               packet_id);
+        if (g_config.trace_packets)
+            printf("fd=%d PUBACK mid=%u for QoS2 message, ignored\n", c->fd,
+                   packet_id);
     } else {
-        printf("fd=%d PUBACK mid=%u (unknown, ignored)\n", c->fd, packet_id);
+        if (g_config.trace_packets)
+            printf("fd=%d PUBACK mid=%u (unknown, ignored)\n", c->fd, packet_id);
     }
     return 0;
 }
@@ -696,22 +785,26 @@ static int handle_pubrec(connection_t *c, const uint8_t *body,
         return -1;
 
     session_t *sess = c->session;
-    inflight_entry_t *e =
-        sess ? session_inflight_find(sess, packet_id) : nullptr;
+    if (!sess) return -1;
+    std::lock_guard delivery(sess->deliveryMutex);
+    inflight_entry_t *e = session_inflight_find(sess, packet_id);
     if (!e || e->qos != 2) {
-        printf("fd=%d PUBREC mid=%u (unknown, ignored)\n", c->fd, packet_id);
+        if (g_config.trace_packets)
+            printf("fd=%d PUBREC mid=%u (unknown, ignored)\n", c->fd, packet_id);
         return 0;
     }
 
     if (e->state != INFLIGHT_WAIT_PUBCOMP) {
         e->state = INFLIGHT_WAIT_PUBCOMP;
         e->last_sent_ms = connection_now_ms();
-        persistence_save();
+        if (!sess->clean_session)
+            persistence_save();
     }
     if (send_pubrel(c, packet_id) < 0)
         return -1;
 
-    printf("fd=%d PUBREL sent for mid=%u\n", c->fd, packet_id);
+    if (g_config.trace_packets)
+        printf("fd=%d PUBREL queued for mid=%u\n", c->fd, packet_id);
     return 0;
 }
 
@@ -733,15 +826,17 @@ static int handle_pubrel(connection_t *c, const uint8_t *body,
         sess ? session_incoming_qos2_find(sess, packet_id) : nullptr;
 
     if (in) {
-        printf("fd=%d PUBREL mid=%u -> deliver exactly once\n", c->fd,
-               packet_id);
+        if (g_config.trace_packets)
+            printf("fd=%d PUBREL mid=%u -> deliver exactly once\n", c->fd,
+                   packet_id);
         broker_publish(in->topic.get(), in->topic_len, in->payload.get(), in->payload_len,
                        2, in->retain);
         session_incoming_qos2_remove(sess, packet_id);
     } else {
         // 重复 PUBREL 或未知 id：仍然回 PUBCOMP，避免发布者卡住
-        printf("fd=%d PUBREL mid=%u (already completed, ignored)\n", c->fd,
-               packet_id);
+        if (g_config.trace_packets)
+            printf("fd=%d PUBREL mid=%u (already completed, ignored)\n", c->fd,
+                   packet_id);
     }
 
     return send_pubcomp(c, packet_id) < 0 ? -1 : 0;
@@ -762,15 +857,18 @@ static int handle_pubcomp(connection_t *c, const uint8_t *body,
         return -1;
 
     session_t *sess = c->session;
-    inflight_entry_t *e =
-        sess ? session_inflight_find(sess, packet_id) : nullptr;
+    if (!sess) return -1;
+    std::lock_guard delivery(sess->deliveryMutex);
+    inflight_entry_t *e = session_inflight_find(sess, packet_id);
     if (e && e->qos == 2 && e->state == INFLIGHT_WAIT_PUBCOMP) {
         session_inflight_remove(sess, packet_id);
-        printf("fd=%d PUBCOMP mid=%u, inflight=%d\n", c->fd, packet_id,
-               sess->inflight_count);
+        if (g_config.trace_packets)
+            printf("fd=%d PUBCOMP mid=%u, inflight=%zu\n", c->fd, packet_id,
+                   sess->inflight.size());
         session_flush_queue(sess, c);
     } else {
-        printf("fd=%d PUBCOMP mid=%u (unknown, ignored)\n", c->fd, packet_id);
+        if (g_config.trace_packets)
+            printf("fd=%d PUBCOMP mid=%u (unknown, ignored)\n", c->fd, packet_id);
     }
     return 0;
 }
@@ -1060,10 +1158,8 @@ void mqtt_retransmit_all(uint64_t now_ms) {
             c->dead)
             continue;
 
-        for (int i = 0; i < MAX_INFLIGHT; i++) {
-            inflight_entry_t *e = &s->inflight[i];
-            if (!e->in_use)
-                continue;
+        for (auto& entry : s->inflight) {
+            auto *e = &entry;
 
             const char *reason = nullptr;
             if (inflight_should_drop(e, now_ms, &reason)) {
@@ -1107,7 +1203,8 @@ void mqtt_retransmit_all(uint64_t now_ms) {
     }
 }
 
-int mqtt_process(connection_t *c) {
+int mqtt_process(connection_t *c, bool shared) {
+    OutputBatch batch;
     for (;;) {
         size_t avail = c->input.size();
         if (avail == 0) {
@@ -1135,20 +1232,31 @@ int mqtt_process(connection_t *c) {
         if (avail < hdr.total_len)
             return 0;
 
+        // Leave the first state-changing packet intact for exclusive dispatch.
+        // A read-only publish may still modify one destination's QoS state,
+        // serialized by that session's deliveryMutex.
+        if (shared) {
+            const bool publish = hdr.type == MQTT_PUBLISH && !(hdr.flags & 1) &&
+                                 ((hdr.flags >> 1) & 3) <= 1;
+            const bool ack = hdr.type == MQTT_PUBACK || hdr.type == MQTT_PUBREC ||
+                             hdr.type == MQTT_PUBCOMP;
+            if (c->state != CONN_STATE_CONNECTED || (!publish && !ack && hdr.type != MQTT_PINGREQ))
+                return MQTT_NEEDS_EXCLUSIVE;
+        }
+
         // 缓冲区里已经有一条完整报文
         const uint8_t *body = buf + hdr.header_len;
         size_t body_len = hdr.remaining_length;
 
-        printf("fd=%d packet: type=%s(%u), flags=0x%X, remaining_length=%u, "
-               "total=%zu\n",
-               c->fd, packet_type_name(hdr.type), hdr.type, hdr.flags,
-               hdr.remaining_length, hdr.total_len);
+        if (g_config.trace_packets)
+            printf("fd=%d packet: type=%s(%u), flags=0x%X, remaining_length=%u, "
+                   "total=%zu\n",
+                   c->fd, packet_type_name(hdr.type), hdr.type, hdr.flags,
+                   hdr.remaining_length, hdr.total_len);
 
         if (dispatch_packet(c, &hdr, body, body_len) < 0)
             return -1;
 
         c->input.consume(hdr.total_len);
-        if (!c->input.size()) {
-        }
     }
 }

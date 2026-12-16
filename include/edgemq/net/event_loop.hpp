@@ -5,6 +5,10 @@
 #include <thread>
 #include <unordered_map>
 #include <chrono>
+#include <mutex>
+#include <span>
+#include <vector>
+#include <initializer_list>
 
 struct BrokerState;
 struct TcpConnection;
@@ -27,8 +31,8 @@ public:
     }
 };
 
-// Channel table changes and dispatch are serialized by BrokerState::mutex.
-// Only the wait itself runs outside the lock. IDs protect queued events from fd reuse.
+// Registration and removal require the routing write lock. Consumers resolve
+// channel IDs under a routing read lock, never raw pointers across lock changes.
 class EventLoop {
     BrokerState& state_;
     Poller poller_;
@@ -38,14 +42,23 @@ class EventLoop {
     std::atomic<bool> stopping_{false};
     std::thread thread_;
     std::thread::id owner_;
+    std::mutex inboxMutex_;
+    std::vector<uintptr_t> pending_, ready_;
+    void drainInbox();
     void wake();
     void run();
+    bool enqueue(TcpConnection&, std::initializer_list<std::span<const uint8_t>>, size_t);
 public:
     explicit EventLoop(BrokerState&);
     ~EventLoop();
     void stop();
     void attach(TcpConnection&);
     void detach(TcpConnection&);
+    TcpConnection *lookup(uintptr_t id) const;
+    using Parts = std::initializer_list<std::span<const uint8_t>>;
+    bool post(TcpConnection&, Parts parts);
+    bool postReserved(TcpConnection&, std::span<const uint8_t> bytes);
+    bool collect(TcpConnection&, bool dequeue = false);
     bool update(TcpConnection&, uint32_t flags);
     bool isOwner() const { return owner_ == std::this_thread::get_id(); }
 };

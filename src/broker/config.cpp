@@ -4,6 +4,7 @@ broker_config_t g_config;
 
 void config_defaults(void) {
     g_config.io_threads = 0;
+    g_config.trace_packets = false;
     g_config.max_sessions = 1024;
     g_config.max_retained = 4096;
     g_config.max_subscriptions = 256;

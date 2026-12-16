@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <future>
 #include <sys/socket.h>
 
@@ -132,9 +133,15 @@ double run(int workers, bool split) {
     check(!state.failed && !connection_first());
     return pairs*window*batches/elapsed;
 }
-int main() {
+int main(int argc, char **argv) {
     check(std::freopen("/dev/null","w",stdout)!=nullptr);
     config_defaults();
+    if (argc == 2 && std::strcmp(argv[1], "--trace-packets") == 0)
+        g_config.trace_packets = true;
+    else if (argc != 1) {
+        fprintf(stderr, "usage: %s [--trace-packets]\n", argv[0]);
+        return 2;
+    }
     constexpr int modes[]{0,1,2,4};
     fprintf(stderr,"round,placement,workers,verified_messages_per_second\n");
     for (int round=0;round<8;++round)

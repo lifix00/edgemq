@@ -51,6 +51,10 @@ void BrokerServer::shutdown() {
     reactor().remove(listener.fd());
     listener = edgemq::Socket(-1);
 
+    // All worker threads have joined. Drain their last posts before sending Wills.
+    for (auto *c = connection_first(); c; c = connection_next(c))
+        if (c->channel.owner && !c->dead) c->channel.owner->collect(*c, true);
+
     // 是否真正发布由 mqtt_publish_will 判断：
     // 只有 CONNECT 成功且 Will 尚未被正常 DISCONNECT 清除的连接才会发布。
     for (connection_t *c = connection_first(); c; c = connection_next(c))
@@ -82,13 +86,14 @@ void BrokerServer::shutdown() {
 }
 
 // 处理一个连接上的 Poller::Read：先读 socket，再解析已缓冲的 MQTT 报文
-static void handle_connection_read(connection_t *c) {
-    connection_read_result_t rr = c->receive();
-
-    int rc = mqtt_process(c);
+static void finish_read(connection_t *c, connection_read_result_t rr, int rc) {
     if (rc < 0 || c->want_close) {
-        if (c->output.size())
-            return; // 等 Poller::Write flush 完再关
+        if (c->output.size() && !c->dead) {
+            // 批次末尾可能遇到背压。排空已接受的确认包后必须真正关闭。
+            c->want_close = 1;
+            connection_update_events(c);
+            return;
+        }
         goto close_conn;
     }
     // 扩容到上限后仍然塞满，且协议层也消费不出完整报文：放弃
@@ -105,6 +110,26 @@ static void handle_connection_read(connection_t *c) {
 close_conn:
     printf("fd=%d connection closed\n", c->fd);
     connection_mark_dead(c);
+}
+
+static void handle_connection_read(connection_t *c, BrokerServer::RoutingRead *read) {
+    auto rr = c->receive();
+    int rc = mqtt_process(c, read != nullptr);
+    if (rc != MQTT_NEEDS_EXCLUSIVE) {
+        finish_read(c, rr, rc);
+        return;
+    }
+
+    // No pointers survive the lock transition. A takeover may have retired
+    // this channel, or the kernel may already have reused its file descriptor.
+    const auto channel = c->channel;
+    read->unlock();
+    {
+        std::lock_guard write(brokerState().mutex);
+        if (auto *live = channel.owner->lookup(channel.id))
+            finish_read(live, rr, mqtt_process(live));
+    }
+    read->lock();
 }
 
 void BrokerServer::acceptReady() {
@@ -135,7 +160,7 @@ void BrokerServer::acceptReady() {
     }
 }
 
-void BrokerServer::dispatchClient(const Poller::Event& event) {
+void BrokerServer::dispatchClient(const Poller::Event& event, RoutingRead *read) {
     // ---- 普通连接 ----
     auto *c = static_cast<connection_t *>(event.data.ptr);
     if (c->dead)
@@ -143,8 +168,8 @@ void BrokerServer::dispatchClient(const Poller::Event& event) {
 
     // 先读完可读数据，避免 DISCONNECT 和 EOF/HUP 同时到达时
     // 直接按异常断开处理，错误地发布 Will
-    if (event.events & Poller::Read) {
-        handle_connection_read(c);
+    if ((event.events & Poller::Read) && !c->want_close) {
+        handle_connection_read(c, read);
         return;
     }
 
@@ -162,7 +187,7 @@ void BrokerServer::dispatchClient(const Poller::Event& event) {
         if (c->tls_read_wants_write) {
             // SSL_read 之前需要先写（如 KeyUpdate），写完后重试读
             c->tls_read_wants_write = 0;
-            handle_connection_read(c);
+            handle_connection_read(c, read);
             return;
         }
         if (c->want_close && !c->output.size()) {
@@ -201,6 +226,7 @@ int BrokerServer::run(int port, const char *state_path) {
     for (int i = 0; i < g_config.io_threads; ++i)
         workers.push_back(std::make_unique<EventLoop>(state));
     Poller::Event events[MAX_EVENTS];
+    Timer keepalive(connection_now_ms());
     Timer retry(connection_now_ms());
     Timer stats(connection_now_ms());
     Timer expiry(connection_now_ms());
@@ -228,7 +254,8 @@ int BrokerServer::run(int port, const char *state_path) {
 
         // 先检查 Keep Alive 超时，再统一回收 dead 连接（含 Will 发布）
         uint64_t now = connection_now_ms();
-        connection_check_keepalive(now);
+        if (keepalive.due(now, 50))
+            connection_check_keepalive(now);
         connection_reap_dead();
 
         // 每秒扫描一次离线持久会话；用 wall clock 判断跨重启的过期时间
