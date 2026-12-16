@@ -1,19 +1,24 @@
 #pragma once
 #include "edgemq/broker/session.hpp"
 #include <list>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
+
+namespace edgemq {
 
 struct RetainedMessage {
     std::string topic;
-    std::vector<uint8_t> payload;
-    uint8_t qos;
+    std::vector<std::uint8_t> payload;
+    QoS qos{};
 };
 
 void retained_init();
-int retained_store(const char *topic, size_t topic_len, const uint8_t *payload,
-                   size_t payload_len, uint8_t qos);
-int retained_deliver(session_t *sess, const char *filter, uint8_t granted_qos);
-const std::list<RetainedMessage>& retained_messages();
+int retained_store(std::string_view topic, std::span<const std::uint8_t> payload, QoS qos);
+int retained_deliver(Session *sess, std::string_view filter, QoS granted_qos);
+const std::list<RetainedMessage> &retained_messages();
 int retained_count();
 void retained_clear_all();
+
+} // namespace edgemq

@@ -1,19 +1,38 @@
 #pragma once
-#include "edgemq/broker/session.hpp"
 #include "edgemq/broker/retained.hpp"
+#include "edgemq/broker/session.hpp"
 #include "edgemq/broker/topic_trie.hpp"
-#include <mutex>
-#include <shared_mutex>
 #include <atomic>
 #include <cassert>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+
+namespace edgemq {
+
+// 透明哈希：find(string_view) 不再为每次查找构造临时 std::string。
+struct StringHash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view value) const noexcept {
+        return std::hash<std::string_view>{}(value);
+    }
+    std::size_t operator()(const std::string &value) const noexcept {
+        return operator()(std::string_view(value));
+    }
+    std::size_t operator()(const char *value) const noexcept {
+        return operator()(std::string_view(value));
+    }
+};
 
 struct SessionManager {
-    static constexpr unsigned bucketCount = 64;
-    session_t *buckets[bucketCount]{};
-    std::atomic<uint64_t> sequence{};
-    session_t *find(const char *id) const;
-    session_t *first() const;
-    session_t *next(session_t *session) const;
+    std::unordered_map<std::string, std::unique_ptr<Session>, StringHash, std::equal_to<>> entries;
+    std::atomic<std::uint64_t> sequence{};
+
+    Session *find(std::string_view id) const;
 };
 
 // Only the corresponding event loop writes a shard. The stats snapshot reads
@@ -37,7 +56,7 @@ struct BrokerState {
     TcpConnection *connections{};
     std::atomic<TcpConnection *> deadHead{};
     TopicTrie trie;
-    subscription *head{}, *tail{};
+    Subscription *head{}, *tail{};
     int count{};
 };
 
@@ -46,14 +65,28 @@ class StateScope {
     inline static thread_local TrafficCounters *traffic_ = nullptr;
     BrokerState *previous_ = active_;
     TrafficCounters *previousTraffic_ = traffic_;
-public:
-    explicit StateScope(BrokerState& state, TrafficCounters *traffic = nullptr) {
+
+  public:
+    explicit StateScope(BrokerState &state, TrafficCounters *traffic = nullptr) {
         active_ = &state;
         traffic_ = traffic ? traffic : &state.mainTraffic;
     }
-    static TrafficCounters& traffic() { assert(traffic_); return *traffic_; }
-    StateScope(const StateScope&) = delete;
-    ~StateScope() { active_ = previous_; traffic_ = previousTraffic_; }
-    static BrokerState& current() { assert(active_); return *active_; }
+    static TrafficCounters &traffic() {
+        assert(traffic_);
+        return *traffic_;
+    }
+    StateScope(const StateScope &) = delete;
+    ~StateScope() {
+        active_ = previous_;
+        traffic_ = previousTraffic_;
+    }
+    static BrokerState &current() {
+        assert(active_);
+        return *active_;
+    }
 };
-inline BrokerState& brokerState() { return StateScope::current(); }
+inline BrokerState &brokerState() {
+    return StateScope::current();
+}
+
+} // namespace edgemq

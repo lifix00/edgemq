@@ -1,61 +1,57 @@
-#include "edgemq/broker/state.hpp"
-#include <new>
 #include "edgemq/broker/session.hpp"
 #include "edgemq/broker/config.hpp"
 #include "edgemq/broker/connection.hpp"
 #include "edgemq/broker/persistence.hpp"
+#include "edgemq/broker/state.hpp"
 #include "edgemq/broker/subscription.hpp"
 
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <iterator>
+#include <memory>
+#include <new>
+#include <string>
 
-uint64_t session_wall_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+namespace edgemq {
+
+edgemq::WallTimePoint session_wall_now() {
+    return edgemq::WallClock::now();
 }
 
-static unsigned session_hash(const char *client_id) {
-    unsigned h = 5381;
-    while (*client_id)
-        h = ((h << 5) + h) ^ (unsigned char)*client_id++;
-    return h % SessionManager::bucketCount;
-}
+namespace {
 
-bool StoredMessage::copy_message(const char *name, size_t name_size,
-                                 const uint8_t *data, size_t data_size) {
-    auto key = std::unique_ptr<char[]>(new (std::nothrow) char[name_size]);
-    auto body = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[data_size]);
-    if (!key || !body) return false;
-    if (name_size) memcpy(key.get(), name, name_size);
-    if (data_size) memcpy(body.get(), data, data_size);
-    topic = std::move(key);
-    payload = std::move(body);
-    topic_len = name_size;
-    payload_len = data_size;
+bool storeMessage(StoredMessage &out, std::string_view topic,
+                  std::span<const std::uint8_t> payload) try {
+    if (topic.empty())
+        out.topic.clear();
+    else
+        out.topic.assign(topic.data(), topic.size());
+    if (payload.empty())
+        out.payload.clear();
+    else
+        out.payload.assign(payload.begin(), payload.end());
     return true;
+} catch (const std::bad_alloc &) {
+    return false;
 }
 
-void session_store_init(void) {
-    memset(brokerState().sessions.buckets, 0, sizeof(brokerState().sessions.buckets));
+} // namespace
+
+void session_store_init() {
+    brokerState().sessions.entries.clear();
 }
 
-session_t *SessionManager::find(const char *client_id) const {
-    if (!client_id)
-        return nullptr;
-    unsigned b = session_hash(client_id);
-    for (session_t *s = buckets[b]; s; s = s->hash_next) {
-        if (strcmp(s->client_id, client_id) == 0)
-            return s;
-    }
-    return nullptr;
+Session *SessionManager::find(std::string_view client_id) const {
+    auto it = entries.find(client_id);
+    return it == entries.end() ? nullptr : it->second.get();
 }
 
-session_t *session_find(const char *client_id) { return brokerState().sessions.find(client_id); }
+Session *session_find(std::string_view client_id) {
+    return brokerState().sessions.find(client_id);
+}
 
-void session_touch(session_t *s) {
+void session_touch(Session *s) {
     if (!s)
         return;
     s->last_active_seq = ++brokerState().sessions.sequence;
@@ -64,18 +60,21 @@ void session_touch(session_t *s) {
         persistence_save();
 }
 
-int session_persistent_count(void) {
+int session_persistent_count() {
     int n = 0;
-    for (session_t *s = session_first(); s; s = session_next(s)) {
-        if (!s->clean_session)
+    for (const auto &[id, session] : brokerState().sessions.entries) {
+        (void)id;
+        if (!session->clean_session)
             n++;
     }
     return n;
 }
 
-static int evict_oldest_offline_session(void) {
-    session_t *victim = nullptr;
-    for (session_t *s = session_first(); s; s = session_next(s)) {
+static int evict_oldest_offline_session() {
+    Session *victim = nullptr;
+    for (const auto &[id, session] : brokerState().sessions.entries) {
+        (void)id;
+        Session *s = session.get();
         if (s->clean_session || s->conn)
             continue;
         if (!victim || s->last_active_seq < victim->last_active_seq)
@@ -84,71 +83,78 @@ static int evict_oldest_offline_session(void) {
     if (!victim)
         return -1;
 
-    printf("evict offline session '%s' (max_sessions=%d)\n",
-           victim->client_id, g_config.max_sessions);
+    printf("evict offline session '%s' (max_sessions=%d)\n", victim->client_id,
+           g_config.max_sessions);
     session_destroy(victim);
     return 0;
 }
 
-session_t *session_create(const char *client_id, uint8_t clean_session,
-                          uint16_t keep_alive) {
-    if (!client_id || strlen(client_id) >= MAX_CLIENT_ID_LEN)
+Session *session_create(std::string_view client_id, bool clean_session, std::uint16_t keep_alive) {
+    if (client_id.size() >= MaxClientIdLen)
         return nullptr;
 
-    if (clean_session == 0 && !persistence_is_loading() &&
-        g_config.max_sessions > 0) {
+    if (!clean_session && !persistence_is_loading() && g_config.max_sessions > 0) {
         while (session_persistent_count() >= g_config.max_sessions) {
             if (evict_oldest_offline_session() < 0) {
-                fprintf(stderr,
-                        "session limit reached (%d), reject '%s'\n",
-                        g_config.max_sessions, client_id);
+                fprintf(stderr, "session limit reached (%d), reject '%.*s'\n",
+                        g_config.max_sessions, static_cast<int>(client_id.size()),
+                        client_id.data());
                 return nullptr;
             }
         }
     }
 
-    session_t *s = new (std::nothrow) session_t{};
+    auto s = std::unique_ptr<Session>(new (std::nothrow) Session{});
     if (!s)
         return nullptr;
 
-    snprintf(s->client_id, sizeof(s->client_id), "%s", client_id);
+    if (!client_id.empty())
+        memcpy(s->client_id, client_id.data(), client_id.size());
+    s->client_id[client_id.size()] = '\0';
     s->clean_session = clean_session;
     s->keep_alive = keep_alive;
     s->next_packet_id = 1;
-    session_touch(s);
 
-    unsigned b = session_hash(s->client_id);
-    s->hash_next = brokerState().sessions.buckets[b];
-    brokerState().sessions.buckets[b] = s;
-    return s;
+    auto *raw = s.get();
+    try {
+        const auto [it, inserted] =
+            brokerState().sessions.entries.emplace(std::string(client_id), std::move(s));
+        (void)it;
+        if (!inserted)
+            return nullptr;
+    } catch (const std::bad_alloc &) {
+        return nullptr;
+    }
+    session_touch(raw);
+    return raw;
 }
 
-void session_attach(session_t *s, connection_t *c) {
+void session_attach(Session *s, TcpConnection *c) {
     s->conn = c;
     c->session = s;
-    c->state = CONN_STATE_CONNECTED;
-    s->offline_since_ms = 0;
+    c->state = ConnectionState::Connected;
+    s->offline_since = {};
     session_touch(s);
 }
 
-void session_mark_offline(session_t *s) {
+void session_mark_offline(Session *s) {
     if (!s || s->conn)
         return;
-    s->offline_since_ms = session_wall_now_ms();
+    s->offline_since = session_wall_now();
     session_touch(s);
 }
 
-void session_detach(session_t *s) {
+void session_detach(Session *s) {
     if (!s || !s->conn)
         return;
-    connection_t *c = s->conn;
+    TcpConnection *c = s->conn;
     s->conn = nullptr;
     c->session = nullptr;
-    c->state = CONN_STATE_CONNECTING;
+    c->state = ConnectionState::Connecting;
     session_mark_offline(s);
 }
 
-void session_destroy(session_t *s) {
+void session_destroy(Session *s) {
     if (!s)
         return;
 
@@ -158,89 +164,54 @@ void session_destroy(session_t *s) {
     session_queue_clear(s);
     session_incoming_qos2_clear(s);
 
-    unsigned b = session_hash(s->client_id);
-    session_t **pp = &brokerState().sessions.buckets[b];
-    while (*pp) {
-        if (*pp == s) {
-            *pp = s->hash_next;
-            break;
-        }
-        pp = &(*pp)->hash_next;
-    }
     if (!s->clean_session)
         persistence_save();
-    delete s;
+    auto &entries = brokerState().sessions.entries;
+    auto it = entries.find(std::string_view(s->client_id));
+    if (it != entries.end())
+        entries.erase(it);
 }
 
-session_t *SessionManager::first(void) const {
-    for (unsigned i = 0; i < SessionManager::bucketCount; i++) {
-        if (buckets[i])
-            return buckets[i];
-    }
-    return nullptr;
+void session_clear_all() {
+    auto &entries = brokerState().sessions.entries;
+    while (!entries.empty())
+        session_destroy(entries.begin()->second.get());
 }
 
-session_t *session_first(void) { return brokerState().sessions.first(); }
-
-session_t *SessionManager::next(session_t *s) const {
-    if (!s)
-        return nullptr;
-    if (s->hash_next)
-        return s->hash_next;
-
-    unsigned b = session_hash(s->client_id);
-    for (unsigned i = b + 1; i < SessionManager::bucketCount; i++) {
-        if (buckets[i])
-            return buckets[i];
-    }
-    return nullptr;
-}
-
-session_t *session_next(session_t *s) { return brokerState().sessions.next(s); }
-
-void session_clear_all(void) {
-    session_t *s = session_first();
-    while (s) {
-        session_t *next = session_next(s);
-        session_destroy(s);
-        s = next;
-    }
-}
-
-void session_expire_offline(uint64_t now_ms) {
-    if (g_config.session_expiry_ms <= 0)
+void session_expire_offline(edgemq::WallTimePoint now_ms) {
+    if (g_config.session_expiry <= std::chrono::milliseconds::zero())
         return;
 
-    uint64_t ttl = (uint64_t)g_config.session_expiry_ms;
-    session_t *s = session_first();
-    while (s) {
-        // session_destroy() 会释放 s，先算好 next
-        session_t *next = session_next(s);
-        if (!s->clean_session && !s->conn && s->offline_since_ms != 0 &&
-            now_ms >= s->offline_since_ms &&
-            now_ms - s->offline_since_ms >= ttl) {
-            printf("expire offline session '%s' (offline %llu ms)\n",
-                   s->client_id,
-                   (unsigned long long)(now_ms - s->offline_since_ms));
+    auto &entries = brokerState().sessions.entries;
+    for (auto it = entries.begin(); it != entries.end();) {
+        auto next = std::next(it);
+        Session *s = it->second.get();
+        if (!s->clean_session && !s->conn && s->offline_since != edgemq::WallTimePoint{} &&
+            now_ms >= s->offline_since && now_ms - s->offline_since >= g_config.session_expiry) {
+            const auto offline_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(now_ms - s->offline_since)
+                    .count();
+            printf("expire offline session '%s' (offline %lld ms)\n", s->client_id,
+                   static_cast<long long>(offline_ms));
             session_destroy(s);
         }
-        s = next;
+        it = next;
     }
 }
 
 // ==== packet id / inflight ====
 
-uint16_t session_alloc_packet_id(session_t *s) {
-    if (s->inflight.size() >= MAX_INFLIGHT)
+std::uint16_t session_alloc_packet_id(Session *s) {
+    if (s->inflight.size() >= MaxInflight)
         return 0;
 
     // packet id 1..65535 循环，跳过仍被 inflight 占用的编号
-    for (uint32_t i = 0; i < 65535; i++) {
+    for (std::uint32_t i = 0; i < 65535; i++) {
         if (s->next_packet_id == 0)
             s->next_packet_id = 1;
 
-        uint16_t pid = s->next_packet_id;
-        s->next_packet_id = (pid == 65535) ? 1 : (uint16_t)(pid + 1);
+        std::uint16_t pid = s->next_packet_id;
+        s->next_packet_id = (pid == 65535) ? 1 : static_cast<std::uint16_t>(pid + 1);
 
         if (!session_inflight_find(s, pid))
             return pid;
@@ -248,58 +219,54 @@ uint16_t session_alloc_packet_id(session_t *s) {
     return 0;
 }
 
-inflight_entry_t *session_inflight_find(session_t *s, uint16_t packet_id) {
+InflightEntry *session_inflight_find(Session *s, std::uint16_t packet_id) {
     return s->inflight.find(packet_id);
 }
 
-inflight_entry_t *session_inflight_add(session_t *s, uint16_t packet_id,
-                                       uint8_t qos, uint8_t retain,
-                                       const char *topic, size_t topic_len,
-                                       const uint8_t *payload,
-                                       size_t payload_len) {
+InflightEntry *session_inflight_add(Session *s, std::uint16_t packet_id, QoS qos, bool retain,
+                                    std::string_view topic, std::span<const std::uint8_t> payload) {
     auto *slot = s->inflight.insert(packet_id);
     if (!slot)
         return nullptr;
-    if (!slot->copy_message(topic, topic_len, payload, payload_len)) {
+    if (!storeMessage(*slot, topic, payload)) {
         s->inflight.erase(packet_id);
         return nullptr;
     }
     slot->qos = qos;
     // QoS1 等 PUBACK；QoS2 先等 PUBREC，收到 PUBREC 后转 WAIT_PUBCOMP。
-    slot->state = (qos == 2) ? INFLIGHT_WAIT_PUBREC : INFLIGHT_WAIT_PUBACK;
+    slot->state = qos == QoS::ExactlyOnce ? InflightState::WaitPubRec : InflightState::WaitPubAck;
     slot->retain = retain;
-    slot->last_sent_ms = connection_now_ms();
-    slot->first_sent_ms = slot->last_sent_ms;
+    slot->last_sent = edgemq::SteadyClock::now();
+    slot->first_sent = slot->last_sent;
     slot->retry_count = 0;
     session_touch(s);
     return slot;
 }
 
-int session_inflight_remove(session_t *s, uint16_t packet_id) {
+int session_inflight_remove(Session *s, std::uint16_t packet_id) {
     if (!s->inflight.erase(packet_id))
         return 0;
     session_touch(s);
     return 1;
 }
 
-void session_inflight_clear(session_t *s) {
+void session_inflight_clear(Session *s) {
     s->inflight.clear();
 }
 
 // ==== 入站 QoS2 ====
 
-incoming_qos2_entry_t *session_incoming_qos2_find(session_t *s,
-                                                  uint16_t packet_id) {
+IncomingQoS2Entry *session_incoming_qos2_find(Session *s, std::uint16_t packet_id) {
     return s->incoming_qos2.find(packet_id);
 }
 
-incoming_qos2_entry_t *session_incoming_qos2_add(
-    session_t *s, uint16_t packet_id, uint8_t retain, const char *topic,
-    size_t topic_len, const uint8_t *payload, size_t payload_len) {
+IncomingQoS2Entry *session_incoming_qos2_add(Session *s, std::uint16_t packet_id, bool retain,
+                                             std::string_view topic,
+                                             std::span<const std::uint8_t> payload) {
     auto *slot = s->incoming_qos2.insert(packet_id);
     if (!slot)
         return nullptr;
-    if (!slot->copy_message(topic, topic_len, payload, payload_len)) {
+    if (!storeMessage(*slot, topic, payload)) {
         s->incoming_qos2.erase(packet_id);
         return nullptr;
     }
@@ -308,72 +275,51 @@ incoming_qos2_entry_t *session_incoming_qos2_add(
     return slot;
 }
 
-int session_incoming_qos2_remove(session_t *s, uint16_t packet_id) {
+int session_incoming_qos2_remove(Session *s, std::uint16_t packet_id) {
     if (!s->incoming_qos2.erase(packet_id))
         return 0;
     session_touch(s);
     return 1;
 }
 
-void session_incoming_qos2_clear(session_t *s) {
+void session_incoming_qos2_clear(Session *s) {
     s->incoming_qos2.clear();
 }
 
 // ==== 离线队列 ====
 
-int session_queue_push(session_t *s, const char *topic, size_t topic_len,
-                       const uint8_t *payload, size_t payload_len, uint8_t qos,
-                       uint8_t retain) {
-    if (s->queue_count >= MAX_QUEUED_MESSAGES)
+int session_queue_push(Session *s, std::string_view topic, std::span<const std::uint8_t> payload,
+                       QoS qos, bool retain) {
+    if (s->offline_queue.size() >= MaxQueuedMessages)
         return -1;
 
-    queued_message_t *q = new (std::nothrow) queued_message_t{};
-    if (!q)
+    QueuedMessage message;
+    message.qos = qos;
+    message.retain = retain;
+    if (!storeMessage(message, topic, payload))
         return -1;
-
-    if (!q->copy_message(topic, topic_len, payload, payload_len)) {
-        delete q;
+    try {
+        s->offline_queue.push_back(std::move(message));
+    } catch (const std::bad_alloc &) {
         return -1;
     }
-    q->qos = qos;
-    q->retain = retain;
-    q->next = nullptr;
-
-    if (s->queue_tail)
-        s->queue_tail->next = q;
-    else
-        s->queue_head = q;
-    s->queue_tail = q;
-    s->queue_count++;
     session_touch(s);
     return 0;
 }
 
-queued_message_t *session_queue_peek(session_t *s) { return s->queue_head; }
+QueuedMessage *session_queue_peek(Session *s) {
+    return s->offline_queue.empty() ? nullptr : &s->offline_queue.front();
+}
 
-void session_queue_pop(session_t *s) {
-    queued_message_t *q = s->queue_head;
-    if (!q)
+void session_queue_pop(Session *s) {
+    if (s->offline_queue.empty())
         return;
-
-    s->queue_head = q->next;
-    if (!s->queue_head)
-        s->queue_tail = nullptr;
-    s->queue_count--;
-
-    delete q;
-
+    s->offline_queue.pop_front();
     session_touch(s);
 }
 
-void session_queue_clear(session_t *s) {
-    queued_message_t *q = s->queue_head;
-    while (q) {
-        queued_message_t *next = q->next;
-        delete q;
-        q = next;
-    }
-    s->queue_head = nullptr;
-    s->queue_tail = nullptr;
-    s->queue_count = 0;
+void session_queue_clear(Session *s) {
+    s->offline_queue.clear();
 }
+
+} // namespace edgemq

@@ -1,116 +1,100 @@
-#ifndef MQTT_H
-#define MQTT_H
+#pragma once
 
 #include "edgemq/broker/connection.hpp"
+#include "edgemq/broker/session.hpp"
+#include "edgemq/clock.hpp"
+#include "edgemq/net/buffer.hpp"
 
-#include <stddef.h>
-#include <stdint.h>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string_view>
 
-// MQTT Control Packet type
-typedef enum {
-    MQTT_CONNECT = 1,
-    MQTT_CONNACK = 2,
-    MQTT_PUBLISH = 3,
-    MQTT_PUBACK = 4,
-    MQTT_PUBREC = 5,
-    MQTT_PUBREL = 6,
-    MQTT_PUBCOMP = 7,
-    MQTT_SUBSCRIBE = 8,
-    MQTT_SUBACK = 9,
-    MQTT_UNSUBSCRIBE = 10,
-    MQTT_UNSUBACK = 11,
-    MQTT_PINGREQ = 12,
-    MQTT_PINGRESP = 13,
-    MQTT_DISCONNECT = 14,
-} mqtt_packet_type_t;
+namespace edgemq {
+
+// MQTT 控制报文类型，编号即固定头高 4 位。
+enum class PacketType : std::uint8_t {
+    Connect = 1,
+    ConnAck = 2,
+    Publish = 3,
+    PubAck = 4,
+    PubRec = 5,
+    PubRel = 6,
+    PubComp = 7,
+    Subscribe = 8,
+    SubAck = 9,
+    Unsubscribe = 10,
+    UnsubAck = 11,
+    PingReq = 12,
+    PingResp = 13,
+    Disconnect = 14,
+};
 
 // CONNACK 返回码
-#define MQTT_CONNACK_ACCEPTED 0
-#define MQTT_CONNACK_BAD_PROTO_VERSION 1
-#define MQTT_CONNACK_IDENTIFIER_REJECTED 2
-#define MQTT_CONNACK_SERVER_UNAVAILABLE 3
-#define MQTT_CONNACK_BAD_CREDENTIALS 4
-#define MQTT_CONNACK_NOT_AUTHORIZED 5
+enum class ConnackCode : std::uint8_t {
+    Accepted = 0,
+    BadProtocolVersion = 1,
+    IdentifierRejected = 2,
+    ServerUnavailable = 3,
+    BadCredentials = 4,
+    NotAuthorized = 5,
+};
+
+inline constexpr std::uint8_t SubscribeFlags = 0x02;
+inline constexpr std::uint8_t UnsubscribeFlags = 0x02;
+inline constexpr std::uint8_t SubackFailure = 0x80;
 
 // ==== CONNECT ====
-// 解码后的 CONNECT 内容
-typedef struct {
-    const char *client_id; // 指向 rbuf 内部，仅本次处理有效
-    size_t client_id_len;
+// 解码后的 CONNECT 视图：指向本次输入缓冲，仅本次处理有效。
+struct ConnectView {
+    std::string_view client_id;
+    std::string_view will_topic;
+    std::span<const std::uint8_t> will_payload;
+    std::string_view username;
+    std::span<const std::uint8_t> password;
 
-    const char *will_topic;
-    size_t will_topic_len;
-    const void *will_payload;
-    size_t will_payload_len;
-
-    const char *username;
-    size_t username_len;
-    const char *password;
-    size_t password_len;
-
-    uint8_t proto_level;
-    uint8_t clean_session;
-    uint8_t has_will;
-    uint8_t will_qos;
-    uint8_t will_retain;
-    uint8_t has_username;
-    uint8_t has_password;
-    uint16_t keep_alive;
-} mqtt_connect_t;
+    std::uint8_t proto_level{};
+    bool clean_session{};
+    bool has_will{};
+    QoS will_qos{};
+    bool will_retain{};
+    bool has_username{};
+    bool has_password{};
+    std::uint16_t keep_alive{};
+};
 
 // ==== PUBLISH ====
-typedef struct {
-    const char *topic;
-    size_t topic_len;
-    const uint8_t *payload;
-    size_t payload_len;
-    uint8_t qos;
-    uint8_t retain;
-    uint8_t dup;
-    uint16_t packet_id; // qos > 0 时有效
-} mqtt_publish_t;
+// 非拥有型视图：供解码、转发和编码共用，不复制主题与负载。
+struct PublishView {
+    std::string_view topic;
+    std::span<const std::uint8_t> payload;
+    QoS qos{};
+    bool retain{};
+    bool dup{};
+    std::uint16_t packet_id{}; // qos > 0 时有效
+};
 
-int mqtt_decode_connect(const uint8_t *body, size_t body_len,
-                        mqtt_connect_t *out);
+// MQTT UTF-8 字符串校验：格式合法、不含 NUL/代理项/超长编码。
+[[nodiscard]] bool mqtt_utf8_valid(std::string_view text) noexcept;
 
-// 返回 1 成功, 0 数据不够, -1 格式错误
-int mqtt_decode_publish(const uint8_t *body, size_t body_len, uint8_t flags,
-                        mqtt_publish_t *out);
+[[nodiscard]] std::optional<ConnectView> mqtt_decode_connect(std::span<const std::uint8_t> body);
+[[nodiscard]] std::optional<PublishView> mqtt_decode_publish(std::span<const std::uint8_t> body,
+                                                             std::uint8_t flags);
 
-// 编码 QoS 0 发送一条 PUBLISH 给某个连接
-// 返回0 成功（已入发送缓冲），-1 失败
-int mqtt_send_publish_qos0(connection_t *c, const char *topic, size_t topic_len,
-                           const uint8_t *payload, size_t payload_len,
-                           uint8_t retain, uint8_t dup);
+// 编码并发送一条 PUBLISH；调用方负责 packet id 分配与 inflight 登记。
+// 返回 0 成功（已入发送缓冲），-1 失败
+int mqtt_send_publish(TcpConnection *c, const PublishView &message);
 
-// 编码 QoS 1 发送一条 PUBLISH，packet_id 由调用方分配并负责 inflight 登记
-int mqtt_send_publish_qos1(connection_t *c, const char *topic, size_t topic_len,
-                           const uint8_t *payload, size_t payload_len,
-                           uint8_t retain, uint8_t dup, uint16_t packet_id);
-
-// 编码 QoS 2 PUBLISH（PUBLISH 阶段，随后等 PUBREC）
-int mqtt_send_publish_qos2(connection_t *c, const char *topic, size_t topic_len,
-                           const uint8_t *payload, size_t payload_len,
-                           uint8_t retain, uint8_t dup, uint16_t packet_id);
-
-// 扫描所有连接，把超时未收到 PUBACK 的 QoS1 消息以 DUP=1 重发
-void mqtt_retransmit_all(uint64_t now_ms);
+// 扫描所有会话，重发超时未确认的 QoS1/QoS2 消息并补发离线队列
+void mqtt_retransmit_all(edgemq::TimePoint now);
 
 // 连接异常关闭时发布 Will 消息（正常 DISCONNECT 会先清除 Will）
-void mqtt_publish_will(connection_t *c);
-
-// ==== SUBSCRIBE / SUBACK ====
-
-// SUBSCRIBE 固定头必须是 0x02 
-#define MQTT_SUBSCRIBE_FLAGS 0x02
-// UNSUBSCRIBE 固定头必须是 0x02
-#define MQTT_UNSUBSCRIBE_FLAGS 0x02
-// SUBACK 失败返回码
-#define MQTT_SUBACK_FAILURE 0x80
-
+void mqtt_publish_will(TcpConnection *c);
 
 // 读锁下遇到需要写锁的报文时返回此值，保留该报文，待重新验证 Channel 后处理。
-inline constexpr int MQTT_NEEDS_EXCLUSIVE = 1;
-int mqtt_process(connection_t *c, bool shared = false);
+inline constexpr int NeedsExclusive = 1;
+int mqtt_process(TcpConnection *c, bool shared = false);
 
-#endif
+} // namespace edgemq

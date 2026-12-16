@@ -5,11 +5,13 @@
 #include <stdio.h>
 #include <string.h>
 
-#define ACL_MAX_USERS  64
-#define ACL_MAX_RULES  512
-#define ACL_MAX_NAME   128
-#define ACL_READ       1u
-#define ACL_WRITE      2u
+namespace edgemq {
+
+inline constexpr int ACL_MAX_USERS = 64;
+inline constexpr int ACL_MAX_RULES = 512;
+inline constexpr std::size_t ACL_MAX_NAME = 128;
+inline constexpr unsigned ACL_READ = 1u;
+inline constexpr unsigned ACL_WRITE = 2u;
 
 typedef struct {
     char name[ACL_MAX_NAME];
@@ -18,7 +20,7 @@ typedef struct {
 typedef struct {
     int user;
     unsigned actions;
-    char filter[MAX_FILTER_LEN];
+    char filter[MaxFilterLen];
 } acl_rule_t;
 
 static int g_enabled;
@@ -56,8 +58,7 @@ static int add_user(const char *name) {
         return idx;
     if (g_user_count >= ACL_MAX_USERS)
         return -1;
-    snprintf(g_users[g_user_count].name, sizeof(g_users[g_user_count].name),
-             "%s", name);
+    snprintf(g_users[g_user_count].name, sizeof(g_users[g_user_count].name), "%s", name);
     return g_user_count++;
 }
 
@@ -87,8 +88,7 @@ int acl_init(const char *path) {
         if (!*p || *p == '#')
             continue;
 
-        if (strncmp(p, "user", 4) == 0 &&
-            isspace((unsigned char)p[4])) {
+        if (strncmp(p, "user", 4) == 0 && isspace((unsigned char)p[4])) {
             char *name = trim(p + 4);
             if (!*name || strlen(name) >= ACL_MAX_NAME) {
                 acl_load_error(path, lineno, "invalid user name");
@@ -103,8 +103,7 @@ int acl_init(const char *path) {
             continue;
         }
 
-        if (strncmp(p, "topic", 5) == 0 &&
-            isspace((unsigned char)p[5])) {
+        if (strncmp(p, "topic", 5) == 0 && isspace((unsigned char)p[5])) {
             if (current_user < 0) {
                 acl_load_error(path, lineno, "topic rule before user");
                 ok = 0;
@@ -144,8 +143,7 @@ int acl_init(const char *path) {
                 filter = trim(arg + 5);
             }
 
-            if (!*filter || strlen(filter) >= MAX_FILTER_LEN ||
-                !topic_filter_valid(filter)) {
+            if (!*filter || strlen(filter) >= MaxFilterLen || !topic_filter_valid(filter)) {
                 acl_load_error(path, lineno, "invalid topic filter");
                 ok = 0;
                 break;
@@ -181,86 +179,66 @@ int acl_init(const char *path) {
     return 0;
 }
 
-void acl_cleanup(void) { acl_reset(); }
+void acl_cleanup(void) {
+    acl_reset();
+}
 
-int acl_enabled(void) { return g_enabled; }
+int acl_enabled(void) {
+    return g_enabled;
+}
 
 // 用它判断“一条 ACL filter 是否覆盖客户端请求的 filter”。
 // 例如 rule=sensors/# 覆盖 requested=sensors/+/temp；
 // rule=sensors/+ 不覆盖 requested=sensors/+/temp。
-static int filter_covers(const char *rule, const char *requested) {
-    const char *r = rule;
-    const char *q = requested;
+static int filter_covers(const char *rule, std::string_view requested) {
+    // 空字符串可能是“没有下一层”，也可能是“存在一个空层”（如 "a/" 的第二层）。
+    // 用 has_level 区分两者，不能仅凭 std::string_view::empty() 判断。
+    struct LevelCursor {
+        std::string_view rest;
+        bool has_level{true};
+
+        std::string_view level() const {
+            if (rest.empty())
+                return {};
+            const size_t slash = rest.find('/');
+            return rest.substr(0, slash == std::string_view::npos ? rest.size() : slash);
+        }
+        void advance() {
+            if (!has_level)
+                return;
+            const size_t slash = rest.find('/');
+            if (slash == std::string_view::npos) {
+                rest = {};
+                has_level = false;
+            } else {
+                rest.remove_prefix(slash + 1);
+            }
+        }
+    };
+
+    LevelCursor r{rule};
+    LevelCursor q{requested};
 
     for (;;) {
-        if (*r == '#')
-            return 1; // 规则 # 覆盖剩余所有层
-        if (*r == '\0')
-            return *q == '\0';
-        if (*q == '\0')
+        if (!r.has_level)
+            return !q.has_level;
+        const std::string_view r_level = r.level();
+        if (r_level == "#")
+            return 1; // 合法 filter 中 # 独占最后一层，覆盖剩余全部层
+        if (!q.has_level)
             return 0;
-        if (*q == '#')
-            return 0; // 请求了 #，但规则不是 #
 
-        const char *r_slash = strchr(r, '/');
-        const char *q_slash = strchr(q, '/');
-        size_t r_len = r_slash ? (size_t)(r_slash - r) : strlen(r);
-        size_t q_len = q_slash ? (size_t)(q_slash - q) : strlen(q);
-
-        if (r_len == 1 && *r == '+') {
-            // 规则 + 覆盖任意单层（包括请求里的 +）
-        } else if (q_len == 1 && *q == '+') {
-            return 0; // 规则是字面量，请求是 +，范围更大
-        } else if (r_len != q_len || memcmp(r, q, r_len) != 0) {
-            return 0;
+        const std::string_view q_level = q.level();
+        if (q_level == "#")
+            return 0; // 请求了 #，但规则当前不是 #
+        if (r_level != "+") {
+            if (q_level == "+" || r_level != q_level)
+                return 0; // 规则是字面量而请求是 +，或字面量不同
         }
 
-        r = r_slash ? r_slash + 1 : r + r_len;
-        q = q_slash ? q_slash + 1 : q + q_len;
+        r.advance();
+        q.advance();
     }
-}
-
-// 发布 topic 可能来自 MQTT 报文，不保证 NUL 结尾，所以按长度匹配。
-static int topic_matches_filter(const char *filter, const char *topic,
-                                size_t topic_len) {
-    const char *f = filter;
-    const char *t = topic;
-    size_t remaining = topic_len;
-    int has_level = 1;
-
-    while (*f) {
-        if (*f == '#')
-            return f[1] == '\0';
-        if (!has_level)
-            return 0;
-
-        const char *f_end = strchr(f, '/');
-        size_t f_len = f_end ? (size_t)(f_end - f) : strlen(f);
-        const char *t_end = static_cast<const char *>(memchr(t, '/', remaining));
-        size_t t_len = t_end ? (size_t)(t_end - t) : remaining;
-
-        if (!(f_len == 1 && *f == '+')) {
-            if (f_len != t_len || memcmp(f, t, f_len) != 0)
-                return 0;
-        }
-
-        if (f_end)
-            f = f_end + 1;
-        else
-            f += f_len;
-
-        if (t_end) {
-            t = t_end + 1;
-            remaining -= t_len + 1;
-            has_level = 1;
-        } else {
-            t += t_len;
-            remaining = 0;
-            has_level = 0;
-        }
-    }
-
-    return !has_level;
 }
 
 static int effective_user(const char *username) {
@@ -271,11 +249,10 @@ static int effective_user(const char *username) {
     return idx;
 }
 
-int acl_check_publish(const char *username, const char *topic,
-                      size_t topic_len) {
+int acl_check_publish(const char *username, std::string_view topic) {
     if (!g_enabled)
         return 1;
-    if (!topic || topic_len == 0)
+    if (topic.empty())
         return 0;
 
     int user = effective_user(username);
@@ -284,17 +261,16 @@ int acl_check_publish(const char *username, const char *topic,
 
     for (int i = 0; i < g_rule_count; i++) {
         acl_rule_t *r = &g_rules[i];
-        if (r->user == user && (r->actions & ACL_WRITE) &&
-            topic_matches_filter(r->filter, topic, topic_len))
+        if (r->user == user && (r->actions & ACL_WRITE) && topic_matches(r->filter, topic))
             return 1;
     }
     return 0;
 }
 
-int acl_check_subscribe(const char *username, const char *filter) {
+int acl_check_subscribe(const char *username, std::string_view filter) {
     if (!g_enabled)
         return 1;
-    if (!filter)
+    if (filter.empty())
         return 0;
 
     int user = effective_user(username);
@@ -303,9 +279,10 @@ int acl_check_subscribe(const char *username, const char *filter) {
 
     for (int i = 0; i < g_rule_count; i++) {
         acl_rule_t *r = &g_rules[i];
-        if (r->user == user && (r->actions & ACL_READ) &&
-            filter_covers(r->filter, filter))
+        if (r->user == user && (r->actions & ACL_READ) && filter_covers(r->filter, filter))
             return 1;
     }
     return 0;
 }
+
+} // namespace edgemq

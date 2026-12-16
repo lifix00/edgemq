@@ -1,36 +1,38 @@
-#ifndef CONFIG_H
-#define CONFIG_H
+#pragma once
 
-#include <stddef.h>
+#include <chrono>
+#include <cstddef>
 
-typedef struct {
-    int io_threads;
-    bool trace_packets;
-    int max_sessions;       // 持久会话上限，0 表示不限制
-    int max_retained;       // retained 消息上限，0 表示不限制
-    int max_subscriptions;  // 每会话订阅上限，0 表示不限制
-    size_t max_read_buffer;
-    size_t max_write_buffer;
-    int qos_retry_ms;
-    int inflight_timeout_ms;   // 发送后多久仍未确认则丢弃，0 = 不限制
-    int max_inflight_retries;  // 最大重传次数，0 = 不限制
-    int session_expiry_ms;     // 离线持久会话存活时间，0 = 不限制
-    int stats_interval_ms;
+namespace edgemq {
+
+struct BrokerConfig {
+    int io_threads{0};
+    bool trace_packets{false};
+    int max_sessions{1024}; // 持久会话上限，0 表示不限制
+    int max_retained{4096}; // retained 消息上限，0 表示不限制
+    int max_subscriptions{256}; // 每会话订阅上限，0 表示不限制
+    std::size_t max_read_buffer{1024u * 1024u};
+    std::size_t max_write_buffer{2u * 1024u * 1024u};
+    std::chrono::milliseconds qos_retry{2000};
+    std::chrono::milliseconds inflight_timeout{60000}; // 0 = 不限制
+    int max_inflight_retries{0}; // 0 = 不限制
+    std::chrono::milliseconds session_expiry{86400000}; // 0 = 不限制
+    std::chrono::milliseconds stats_interval{0}; // 0 = 关闭
 
     // 可选用户名/密码认证；username 为 nullptr 表示关闭认证
-    const char *auth_username;
-    const char *auth_password;
+    const char *auth_username{nullptr};
+    const char *auth_password{nullptr};
 
     // TLS；两个都为空表示明文，任一为空表示配置错误
-    const char *tls_cert;
-    const char *tls_key;
+    const char *tls_cert{nullptr};
+    const char *tls_key{nullptr};
 
     // ACL 文件；nullptr/空表示不启用授权
-    const char *acl_file;
-} broker_config_t;
+    const char *acl_file{nullptr};
+};
 
-extern broker_config_t g_config;
+extern BrokerConfig g_config;
 
-void config_defaults(void);
+void config_defaults();
 
-#endif
+} // namespace edgemq

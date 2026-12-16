@@ -4,8 +4,10 @@
 #include <benchmark/benchmark.h>
 #include <string>
 
+using namespace edgemq;
+
 namespace {
-void EncodeHeader(benchmark::State& state) {
+void EncodeHeader(benchmark::State &state) {
     const auto length = static_cast<size_t>(state.range(0));
     for (auto _ : state) {
         auto header = edgemq::codec::encode(0x32, length);
@@ -14,7 +16,7 @@ void EncodeHeader(benchmark::State& state) {
 }
 BENCHMARK(EncodeHeader)->Arg(64)->Arg(1024)->Arg(65536)->Arg(2097152);
 
-void DecodeHeader(benchmark::State& state) {
+void DecodeHeader(benchmark::State &state) {
     auto header = edgemq::codec::encode(0x32, state.range(0)).value();
     for (auto _ : state) {
         auto decoded = edgemq::codec::decode({header.bytes.data(), header.size});
@@ -23,14 +25,17 @@ void DecodeHeader(benchmark::State& state) {
 }
 BENCHMARK(DecodeHeader)->Arg(64)->Arg(1024)->Arg(65536)->Arg(2097152);
 
-int countHit(subscription *sub, void *) { return sub != nullptr; }
+int countHit(Subscription *sub, void *) {
+    return sub != nullptr;
+}
 
-void MatchTopic(benchmark::State& state) {
+void MatchTopic(benchmark::State &state) {
     TopicTrie trie;
-    subscription_t marker{};
-    auto insert = [&](const std::string& filter) {
+    Subscription marker{};
+    auto insert = [&](const std::string &filter) {
         auto *node = trie.topic_trie_find_or_create(filter.c_str());
-        if (node) node->subscribers = &marker;
+        if (node)
+            node->subscribers = &marker;
         return node != nullptr;
     };
     bool ok = insert("ems/+/soc") && insert("ems/#");
@@ -51,4 +56,4 @@ void MatchTopic(benchmark::State& state) {
     trie.topic_trie_init();
 }
 BENCHMARK(MatchTopic)->Arg(100)->Arg(20000);
-}
+} // namespace

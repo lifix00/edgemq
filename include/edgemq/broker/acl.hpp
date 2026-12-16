@@ -1,7 +1,9 @@
-#ifndef ACL_H
-#define ACL_H
+#pragma once
 
 #include <stddef.h>
+#include <string_view>
+
+namespace edgemq {
 
 // 加载 ACL 文件；path 为 nullptr/空时关闭 ACL（全部允许）。
 // 返回 0 成功，-1 文件或语法错误。
@@ -12,10 +14,10 @@ void acl_cleanup(void);
 
 int acl_enabled(void);
 
-// 发布授权：topic 是带长度的原始 topic，不要求 NUL 结尾
-int acl_check_publish(const char *username, const char *topic, size_t topic_len);
+// 发布授权：topic 可能包含 '/' 且不要求 NUL 结尾
+int acl_check_publish(const char *username, std::string_view topic);
 
-// 订阅授权：filter 是 NUL 结尾的 topic filter，可能包含 +/#
-int acl_check_subscribe(const char *username, const char *filter);
+// 订阅授权：filter 是已校验的 topic filter，可能包含 +/#
+int acl_check_subscribe(const char *username, std::string_view filter);
 
-#endif
+} // namespace edgemq

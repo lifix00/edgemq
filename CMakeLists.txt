@@ -9,11 +9,17 @@ option(EDGEMQ_BENCHMARKS "Build MQTT microbenchmarks" OFF)
 
 option(BUILD_LEARNING "Build learning" ON)
 if(BUILD_LEARNING)
+  include(cmake/AddSingleCppExecs.cmake)
   add_subdirectory(learning)
 endif()
 
 find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
+
+# Apple libc++ 将 std::stop_token / std::jthread 归为实验特性，需显式开启。
+if(APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+  add_compile_options(-fexperimental-library)
+endif()
 
 add_subdirectory(src)
 

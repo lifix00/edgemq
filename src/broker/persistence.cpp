@@ -1,644 +1,622 @@
 #include "edgemq/broker/persistence.hpp"
+#include "edgemq/broker/config.hpp"
 #include "edgemq/broker/retained.hpp"
 #include "edgemq/broker/session.hpp"
+#include "edgemq/broker/state.hpp"
 #include "edgemq/broker/subscription.hpp"
 
-#include <errno.h>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <system_error>
 #include <thread>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <unistd.h>
+#include <vector>
 
-#define STATE_MAGIC     "MQTTSN1\n"
-#define STATE_VERSION   2u
-#define MAX_BLOB_LEN    (16u * 1024u * 1024u)
-#define MAX_RECORDS     1000000u
-#define MAX_PATH_LEN    4096
+namespace edgemq {
+
+namespace {
+
+constexpr std::string_view StateMagic{"MQTTSN1\n"};
+constexpr std::uint32_t StateVersion = 2;
+constexpr std::size_t MaxBlobLen = 16u * 1024u * 1024u;
+constexpr std::uint32_t MaxRecords = 1000000u;
+constexpr std::size_t MaxPathLen = 4096;
 // 合并窗口：短时间内的多次状态修改只生成一份快照。
-#define PERSISTENCE_COALESCE_MS 50u
+constexpr std::chrono::milliseconds PersistenceCoalesce{50};
 
-static char g_path[MAX_PATH_LEN];
-static int g_enabled = 0;
-static int g_loading = 0;
+std::string g_path;
+bool g_enabled = false;
+bool g_loading = false;
 
 // 主线程只设置 dirty；后台线程只消费已经序列化好的内存快照。
-static std::atomic<bool> g_dirty{false};
-static uint64_t g_last_snapshot_ms = 0;
+std::atomic<bool> g_dirty{false};
+std::optional<edgemq::TimePoint> g_last_snapshot;
 
-// ==== 基础读写 ====
+// ==== 拥有型文件指针 ====
+struct FileCloser {
+    void operator()(std::FILE *file) const noexcept {
+        if (file)
+            std::fclose(file);
+    }
+};
+using FilePtr = std::unique_ptr<std::FILE, FileCloser>;
 
-static int write_u8(FILE *f, uint8_t v) {
-    return fputc((int)v, f) == EOF ? -1 : 0;
+// ==== 序列化（内存） ====
+class Writer {
+    std::vector<std::uint8_t> bytes_;
+    bool ok_{true};
+
+  public:
+    bool ok() const { return ok_; }
+
+    void bytes(std::span<const std::uint8_t> data) {
+        if (!ok_)
+            return;
+        bytes_.insert(bytes_.end(), data.begin(), data.end());
+    }
+    void u8(std::uint8_t value) {
+        if (ok_)
+            bytes_.push_back(value);
+    }
+    void u16(std::uint16_t value) {
+        if (!ok_)
+            return;
+        bytes_.push_back(static_cast<std::uint8_t>(value >> 8));
+        bytes_.push_back(static_cast<std::uint8_t>(value & 0xff));
+    }
+    void u32(std::uint32_t value) {
+        if (!ok_)
+            return;
+        for (int shift = 24; shift >= 0; shift -= 8)
+            bytes_.push_back(static_cast<std::uint8_t>(value >> shift));
+    }
+    void u64(std::uint64_t value) {
+        if (!ok_)
+            return;
+        for (int shift = 56; shift >= 0; shift -= 8)
+            bytes_.push_back(static_cast<std::uint8_t>(value >> shift));
+    }
+    void blob(std::string_view data) {
+        blob(std::span<const std::uint8_t>{reinterpret_cast<const std::uint8_t *>(data.data()),
+                                           data.size()});
+    }
+    void blob(std::span<const std::uint8_t> data) {
+        if (!ok_)
+            return;
+        if (data.size() > MaxBlobLen) {
+            ok_ = false;
+            return;
+        }
+        u32(static_cast<std::uint32_t>(data.size()));
+        bytes(data);
+    }
+    std::vector<std::uint8_t> take() { return std::move(bytes_); }
+};
+
+// ==== 反序列化 ====
+bool readExact(std::FILE *file, void *dst, std::size_t n) {
+    return n == 0 || std::fread(dst, 1, n, file) == n;
 }
 
-static int write_u16(FILE *f, uint16_t v) {
-    uint8_t b[2] = {(uint8_t)(v >> 8), (uint8_t)(v & 0xff)};
-    return fwrite(b, 1, sizeof(b), f) == sizeof(b) ? 0 : -1;
-}
-
-static int write_u32(FILE *f, uint32_t v) {
-    uint8_t b[4] = {(uint8_t)(v >> 24), (uint8_t)(v >> 16),
-                    (uint8_t)(v >> 8), (uint8_t)(v & 0xff)};
-    return fwrite(b, 1, sizeof(b), f) == sizeof(b) ? 0 : -1;
-}
-
-static int write_u64(FILE *f, uint64_t v) {
-    uint8_t b[8];
-    for (int i = 0; i < 8; i++)
-        b[i] = (uint8_t)(v >> (56 - 8 * i));
-    return fwrite(b, 1, sizeof(b), f) == sizeof(b) ? 0 : -1;
-}
-
-static int write_bytes(FILE *f, const void *data, size_t len) {
-    if (len == 0)
-        return 0;
-    return fwrite(data, 1, len, f) == len ? 0 : -1;
-}
-
-static int write_blob(FILE *f, const void *data, size_t len) {
-    if (len > MAX_BLOB_LEN)
-        return -1;
-    if (write_u32(f, (uint32_t)len) < 0)
-        return -1;
-    return write_bytes(f, data, len);
-}
-
-static int read_u8(FILE *f, uint8_t *v) {
-    int c = fgetc(f);
+std::optional<std::uint8_t> readU8(std::FILE *file) {
+    const int c = std::fgetc(file);
     if (c == EOF)
-        return -1;
-    *v = (uint8_t)c;
-    return 0;
+        return std::nullopt;
+    return static_cast<std::uint8_t>(c);
 }
 
-static int read_u16(FILE *f, uint16_t *v) {
-    uint8_t b[2];
-    if (fread(b, 1, sizeof(b), f) != sizeof(b))
-        return -1;
-    *v = (uint16_t)((b[0] << 8) | b[1]);
-    return 0;
+std::optional<std::uint16_t> readU16(std::FILE *file) {
+    std::uint8_t b[2];
+    if (!readExact(file, b, sizeof b))
+        return std::nullopt;
+    return static_cast<std::uint16_t>((b[0] << 8) | b[1]);
 }
 
-static int read_u32(FILE *f, uint32_t *v) {
-    uint8_t b[4];
-    if (fread(b, 1, sizeof(b), f) != sizeof(b))
-        return -1;
-    *v = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
-         ((uint32_t)b[2] << 8) | (uint32_t)b[3];
-    return 0;
+std::optional<std::uint32_t> readU32(std::FILE *file) {
+    std::uint8_t b[4];
+    if (!readExact(file, b, sizeof b))
+        return std::nullopt;
+    return (static_cast<std::uint32_t>(b[0]) << 24) | (static_cast<std::uint32_t>(b[1]) << 16) |
+           (static_cast<std::uint32_t>(b[2]) << 8) | static_cast<std::uint32_t>(b[3]);
 }
 
-static int read_u64(FILE *f, uint64_t *v) {
-    uint8_t b[8];
-    if (fread(b, 1, sizeof(b), f) != sizeof(b))
-        return -1;
-    uint64_t value = 0;
-    for (int i = 0; i < 8; i++)
-        value = (value << 8) | b[i];
-    *v = value;
-    return 0;
+std::optional<std::uint64_t> readU64(std::FILE *file) {
+    std::uint8_t b[8];
+    if (!readExact(file, b, sizeof b))
+        return std::nullopt;
+    std::uint64_t value = 0;
+    for (std::uint8_t byte : b)
+        value = (value << 8) | byte;
+    return value;
 }
 
-static int read_blob(FILE *f, uint8_t **out, size_t *out_len) {
-    uint32_t len;
-    if (read_u32(f, &len) < 0 || len > MAX_BLOB_LEN)
-        return -1;
-
-    uint8_t *p = static_cast<uint8_t *>(malloc(len ? len : 1));
-    if (!p)
-        return -1;
-    if (len && fread(p, 1, len, f) != len) {
-        free(p);
-        return -1;
+std::optional<std::vector<std::uint8_t>> readBlob(std::FILE *file) {
+    auto len = readU32(file);
+    if (!len || *len > MaxBlobLen)
+        return std::nullopt;
+    try {
+        std::vector<std::uint8_t> data(*len);
+        if (*len && !readExact(file, data.data(), *len))
+            return std::nullopt;
+        return data;
+    } catch (const std::bad_alloc &) {
+        return std::nullopt;
     }
-    *out = p;
-    *out_len = len;
-    return 0;
 }
 
-static int read_string(FILE *f, char *buf, size_t cap) {
-    uint8_t *p = nullptr;
-    size_t len = 0;
-    if (read_blob(f, &p, &len) < 0)
-        return -1;
-    if (len >= cap || memchr(p, '\0', len)) {
-        free(p);
-        return -1;
-    }
-    memcpy(buf, p, len);
-    buf[len] = '\0';
-    free(p);
-    return 0;
+std::optional<std::string> readString(std::FILE *file, std::size_t capacity) {
+    auto data = readBlob(file);
+    if (!data || data->size() >= capacity)
+        return std::nullopt;
+    if (!data->empty() && std::memchr(data->data(), '\0', data->size()) != nullptr)
+        return std::nullopt;
+    return std::string(data->begin(), data->end());
+}
+
+std::string_view viewOf(const std::vector<std::uint8_t> &bytes) {
+    if (bytes.empty())
+        return {};
+    return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
+}
+
+std::span<const std::uint8_t> spanOf(const std::vector<std::uint8_t> &bytes) {
+    return {bytes.data(), bytes.size()};
 }
 
 // ==== 统计 ====
 
-static uint32_t count_persistent_sessions(void) {
-    uint32_t n = 0;
-    for (session_t *s = session_first(); s; s = session_next(s)) {
-        if (!s->clean_session)
-            n++;
-    }
-    return n;
-}
-
-static uint32_t count_session_subscriptions(session_t *s) {
-    uint32_t n = 0;
-    for (subscription_t *sub = subscription_session_first(s); sub;
-         sub = subscription_session_next(sub)) {
+std::uint32_t countSessionSubscriptions(Session *s) {
+    std::uint32_t n = 0;
+    for (Subscription *sub = subscription_session_first(s); sub;
+         sub = subscription_session_next(sub))
         n++;
-    }
     return n;
 }
 
 // ==== 保存 ====
 
-static int save_retained(FILE *f) {
-    if (write_u32(f, (uint32_t)retained_count()) < 0)
-        return -1;
-    for (const auto& m : retained_messages()) {
-        if (write_blob(f, m.topic.data(), m.topic.size()) < 0 ||
-            write_blob(f, m.payload.data(), m.payload.size()) < 0 ||
-            write_u8(f, m.qos) < 0)
-            return -1;
+void saveRetained(Writer &out) {
+    out.u32(static_cast<std::uint32_t>(retained_count()));
+    for (const auto &m : retained_messages()) {
+        out.blob(m.topic);
+        out.blob(m.payload);
+        out.u8(wireValue(m.qos));
     }
-    return 0;
 }
 
-static int save_sessions(FILE *f) {
-    if (write_u32(f, count_persistent_sessions()) < 0)
-        return -1;
+void saveSessions(Writer &out) {
+    out.u32(static_cast<std::uint32_t>(session_persistent_count()));
 
-    for (session_t *s = session_first(); s; s = session_next(s)) {
+    for (const auto &[client_id, session] : brokerState().sessions.entries) {
+        (void)client_id;
+        Session *s = session.get();
         if (s->clean_session)
             continue;
 
-        size_t cid_len = strlen(s->client_id);
-        if (write_blob(f, s->client_id, cid_len) < 0 ||
-            write_u16(f, s->keep_alive) < 0 ||
-            write_u16(f, s->next_packet_id) < 0 ||
-            write_u64(f, s->offline_since_ms) < 0)
-            return -1;
+        const auto offline_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    s->offline_since.time_since_epoch())
+                                    .count();
+        out.blob(std::string_view(s->client_id));
+        out.u16(s->keep_alive);
+        out.u16(s->next_packet_id);
+        out.u64(static_cast<std::uint64_t>(offline_ms));
 
-        if (write_u32(f, count_session_subscriptions(s)) < 0)
-            return -1;
-        for (subscription_t *sub = subscription_session_first(s); sub;
+        out.u32(countSessionSubscriptions(s));
+        for (Subscription *sub = subscription_session_first(s); sub;
              sub = subscription_session_next(sub)) {
-            if (write_blob(f, sub->topic_filter, strlen(sub->topic_filter)) <
-                    0 ||
-                write_u8(f, sub->qos) < 0)
-                return -1;
+            out.blob(std::string_view(sub->topic_filter));
+            out.u8(wireValue(sub->qos));
         }
 
-        if (write_u32(f, (uint32_t)s->inflight.size()) < 0)
-            return -1;
-        for (auto& entry : s->inflight) {
-            auto *e = &entry;
-            if (write_u16(f, e->packet_id) < 0 || write_u8(f, e->qos) < 0 ||
-                write_u8(f, e->state) < 0 || write_u8(f, e->retain) < 0 ||
-                write_blob(f, e->topic.get(), e->topic_len) < 0 ||
-                write_blob(f, e->payload.get(), e->payload_len) < 0)
-                return -1;
+        out.u32(static_cast<std::uint32_t>(s->inflight.size()));
+        for (const auto &e : s->inflight) {
+            out.u16(e.packet_id);
+            out.u8(wireValue(e.qos));
+            out.u8(static_cast<std::uint8_t>(e.state));
+            out.u8(e.retain ? 1 : 0);
+            out.blob(e.topic);
+            out.blob(e.payload);
         }
 
-        if (write_u32(f, (uint32_t)s->queue_count) < 0)
-            return -1;
-        for (queued_message_t *q = s->queue_head; q; q = q->next) {
-            if (write_blob(f, q->topic.get(), q->topic_len) < 0 ||
-                write_blob(f, q->payload.get(), q->payload_len) < 0 ||
-                write_u8(f, q->qos) < 0 || write_u8(f, q->retain) < 0)
-                return -1;
+        out.u32(static_cast<std::uint32_t>(s->offline_queue.size()));
+        for (const auto &q : s->offline_queue) {
+            out.blob(q.topic);
+            out.blob(q.payload);
+            out.u8(wireValue(q.qos));
+            out.u8(q.retain ? 1 : 0);
         }
 
-        if (write_u32(f, (uint32_t)s->incoming_qos2.size()) < 0)
-            return -1;
-        for (auto& entry : s->incoming_qos2) {
-            auto *in = &entry;
-            if (write_u16(f, in->packet_id) < 0 ||
-                write_u8(f, in->retain) < 0 ||
-                write_blob(f, in->topic.get(), in->topic_len) < 0 ||
-                write_blob(f, in->payload.get(), in->payload_len) < 0)
-                return -1;
+        out.u32(static_cast<std::uint32_t>(s->incoming_qos2.size()));
+        for (const auto &in : s->incoming_qos2) {
+            out.u16(in.packet_id);
+            out.u8(in.retain ? 1 : 0);
+            out.blob(in.topic);
+            out.blob(in.payload);
         }
     }
-    return 0;
 }
-
-int persistence_is_loading(void) { return g_loading; }
 
 // 把当前状态序列化到一块连续内存。这个函数只在主线程调用，
 // 因此读取 session/trie 时不需要额外加锁；后台线程只接触这块
 // 已经构建完成的只读快照。
-static int build_snapshot(uint8_t **out, size_t *out_len) {
-    char *buf = nullptr;
-    size_t len = 0;
-    FILE *f = open_memstream(&buf, &len);
-    if (!f)
-        return -1;
-
-    int ok = 1;
-    if (write_bytes(f, STATE_MAGIC, 8) < 0 ||
-        write_u32(f, STATE_VERSION) < 0 || save_retained(f) < 0 ||
-        save_sessions(f) < 0)
-        ok = 0;
-    if (fclose(f) != 0)
-        ok = 0;
-
-    if (!ok) {
-        free(buf);
-        return -1;
-    }
-    *out = (uint8_t *)buf;
-    *out_len = len;
-    return 0;
+std::optional<std::vector<std::uint8_t>> buildSnapshot() noexcept try {
+    Writer out;
+    out.bytes({reinterpret_cast<const std::uint8_t *>(StateMagic.data()), StateMagic.size()});
+    out.u32(StateVersion);
+    saveRetained(out);
+    saveSessions(out);
+    if (!out.ok())
+        return std::nullopt;
+    return out.take();
+} catch (const std::bad_alloc &) {
+    return std::nullopt;
 }
 
 // 原子写入一块已经序列化好的状态。只做磁盘 I/O，不读取全局状态，
 // 因此可以被后台线程安全调用。
-static int write_snapshot_file(const uint8_t *data, size_t len) {
-    char tmp[MAX_PATH_LEN];
-    int n = snprintf(tmp, sizeof(tmp), "%s.tmp", g_path);
-    if (n < 0 || (size_t)n >= sizeof(tmp)) {
-        fprintf(stderr, "state path too long\n");
-        return -1;
-    }
+int writeSnapshotFile(const std::vector<std::uint8_t> &data) noexcept {
+    try {
+        const std::string tmp = g_path + ".tmp";
+        FilePtr file(std::fopen(tmp.c_str(), "wb"));
+        if (!file) {
+            perror("open state tmp");
+            return -1;
+        }
 
-    FILE *f = fopen(tmp, "wb");
-    if (!f) {
-        perror("open state tmp");
-        return -1;
-    }
+        bool ok =
+            data.empty() || std::fwrite(data.data(), 1, data.size(), file.get()) == data.size();
+        if (ok && std::fflush(file.get()) != 0)
+            ok = false;
+        if (ok && ::fsync(fileno(file.get())) != 0)
+            ok = false;
+        // 写路径必须显式检查 fclose 返回值，不能只依赖 RAII 析构。
+        if (std::fclose(file.release()) != 0)
+            ok = false;
 
-    int ok = fwrite(data, 1, len, f) == len;
-    if (ok && fflush(f) != 0)
-        ok = 0;
-    if (ok && fsync(fileno(f)) != 0)
-        ok = 0;
-    if (fclose(f) != 0)
-        ok = 0;
-
-    if (!ok) {
-        fprintf(stderr, "failed to write state file '%s'\n", g_path);
-        unlink(tmp);
+        if (!ok) {
+            fprintf(stderr, "failed to write state file '%s'\n", g_path.c_str());
+            ::unlink(tmp.c_str());
+            return -1;
+        }
+        if (std::rename(tmp.c_str(), g_path.c_str()) < 0) {
+            perror("rename state");
+            ::unlink(tmp.c_str());
+            return -1;
+        }
+        return 0;
+    } catch (const std::exception &error) {
+        fprintf(stderr, "failed to write state file '%s': %s\n", g_path.c_str(), error.what());
+        return -1;
+    } catch (...) {
+        fprintf(stderr, "failed to write state file '%s': unknown exception\n", g_path.c_str());
         return -1;
     }
-    if (rename(tmp, g_path) < 0) {
-        perror("rename state");
-        unlink(tmp);
-        return -1;
-    }
-    return 0;
 }
 
-static void persistence_write_now(void) {
-    uint8_t *buf = nullptr;
-    size_t len = 0;
-    if (build_snapshot(&buf, &len) < 0) {
+bool persistenceWriteNow() {
+    auto snapshot = buildSnapshot();
+    if (!snapshot) {
         fprintf(stderr, "failed to serialize state\n");
-        return;
+        return false;
     }
-    write_snapshot_file(buf, len);
-    free(buf);
+    return writeSnapshotFile(*snapshot) == 0;
 }
 
-namespace {
 // Only immutable serialized snapshots cross the reactor/thread boundary.
 class SnapshotWriter {
-    using Bytes = std::unique_ptr<uint8_t, decltype(&std::free)>;
     std::mutex mutex_;
-    std::condition_variable ready_;
-    Bytes pending_{nullptr, std::free};
-    size_t length_ = 0;
-    bool stopping_ = false;
-    std::thread worker_;
+    std::condition_variable_any ready_;
+    std::vector<std::uint8_t> pending_;
+    bool has_pending_ = false;
+    std::atomic<bool> failed_{false};
+    BrokerState *state_ = nullptr;
+    std::jthread worker_;
 
-    void run() {
-        for (;;) {
-            std::unique_lock lock(mutex_);
-            ready_.wait(lock, [this] { return stopping_ || pending_; });
-            if (stopping_) return;
-            auto data = std::move(pending_);
-            auto length = length_;
-            lock.unlock();
-            if (write_snapshot_file(data.get(), length) < 0)
-                g_dirty = true;
+    void fail(const char *reason) noexcept {
+        fprintf(stderr, "persistence writer failed: %s\n", reason);
+        failed_ = true;
+        g_dirty = true;
+        if (state_)
+            state_->failed = true;
+    }
+
+    void run(std::stop_token stop) noexcept {
+        try {
+            for (;;) {
+                std::unique_lock lock(mutex_);
+                ready_.wait(lock, stop, [this] { return has_pending_; });
+                if (!has_pending_)
+                    return;
+                auto data = std::move(pending_);
+                pending_.clear();
+                has_pending_ = false;
+                lock.unlock();
+                if (writeSnapshotFile(data) < 0)
+                    g_dirty = true;
+            }
+        } catch (const std::exception &error) {
+            fail(error.what());
+        } catch (...) {
+            fail("unknown exception");
         }
     }
 
-public:
-    void start() {
-        stopping_ = false;
+  public:
+    void start(BrokerState &state) {
+        state_ = &state;
+        failed_ = false;
         try {
-            worker_ = std::thread(&SnapshotWriter::run, this);
-        } catch (const std::system_error& e) {
+            worker_ = std::jthread([this](std::stop_token stop) { run(std::move(stop)); });
+        } catch (const std::system_error &e) {
             fprintf(stderr, "Synchronous persistence: %s\n", e.what());
         }
     }
 
-    void submit(uint8_t *buf, size_t length) {
-        Bytes data(buf, std::free);
-        if (!worker_.joinable()) {
-            if (write_snapshot_file(data.get(), length) < 0) g_dirty = true;
+    void submit(std::vector<std::uint8_t> snapshot) {
+        if (failed_.load() || !worker_.joinable()) {
+            if (writeSnapshotFile(snapshot) < 0)
+                g_dirty = true;
             return;
         }
         {
             std::lock_guard lock(mutex_);
-            pending_ = std::move(data);
-            length_ = length;
+            pending_ = std::move(snapshot);
+            has_pending_ = true;
         }
         ready_.notify_one();
     }
 
     void stop() {
-        if (!worker_.joinable()) return;
-        {
-            std::lock_guard lock(mutex_);
-            stopping_ = true;
-        }
-        ready_.notify_one();
+        if (!worker_.joinable())
+            return;
+        worker_.request_stop();
+        ready_.notify_all();
         worker_.join();
-        pending_.reset();
+        std::lock_guard lock(mutex_);
+        pending_.clear();
+        has_pending_ = false;
     }
+
     ~SnapshotWriter() { stop(); }
 };
 SnapshotWriter writer;
+
+// ==== 加载 ====
+
+bool loadRetained(std::FILE *file) {
+    auto count = readU32(file);
+    if (!count || *count > MaxRecords)
+        return false;
+
+    for (std::uint32_t i = 0; i < *count; i++) {
+        auto topic = readBlob(file);
+        auto payload = readBlob(file);
+        auto qos = readU8(file);
+        if (!topic || !payload || !qos || !validQoS(*qos))
+            return false;
+        if (retained_store(viewOf(*topic), spanOf(*payload), qosFromWire(*qos)) < 0)
+            return false;
+    }
+    return true;
+}
+
+bool loadSessions(std::FILE *file, std::uint32_t version) {
+    auto count = readU32(file);
+    if (!count || *count > MaxRecords)
+        return false;
+
+    for (std::uint32_t i = 0; i < *count; i++) {
+        auto client_id = readString(file, MaxClientIdLen);
+        auto keep_alive = readU16(file);
+        auto next_packet_id = readU16(file);
+        if (!client_id || !keep_alive || !next_packet_id)
+            return false;
+        std::uint64_t offline_since_ms = 0;
+        if (version >= 2) {
+            auto value = readU64(file);
+            if (!value)
+                return false;
+            offline_since_ms = *value;
+        }
+
+        Session *s = session_create(*client_id, false, *keep_alive);
+        if (!s)
+            return false;
+        s->next_packet_id = *next_packet_id ? *next_packet_id : 1;
+        // 旧格式没有这个字段；保存时在线（0）的会话重启后从当前时刻开始计时。
+        s->offline_since = offline_since_ms
+                               ? edgemq::WallTimePoint{std::chrono::milliseconds{offline_since_ms}}
+                               : edgemq::WallClock::now();
+
+        auto sub_count = readU32(file);
+        if (!sub_count || *sub_count > MaxRecords)
+            return false;
+        for (std::uint32_t j = 0; j < *sub_count; j++) {
+            auto filter = readString(file, MaxFilterLen);
+            auto qos = readU8(file);
+            if (!filter || !qos || !validQoS(*qos))
+                return false;
+            if (subscription_add(s, *filter, qosFromWire(*qos)) < 0)
+                return false;
+        }
+
+        auto inflight_count = readU32(file);
+        if (!inflight_count || *inflight_count > MaxInflight)
+            return false;
+        for (std::uint32_t j = 0; j < *inflight_count; j++) {
+            auto packet_id = readU16(file);
+            auto qos = readU8(file);
+            auto state = readU8(file);
+            auto retain = readU8(file);
+            auto topic = readBlob(file);
+            auto payload = readBlob(file);
+            if (!packet_id || !qos || !state || !retain || !topic || !payload)
+                return false;
+
+            const bool state_ok =
+                (*qos == 1 && *state == static_cast<std::uint8_t>(InflightState::WaitPubAck)) ||
+                (*qos == 2 && (*state == static_cast<std::uint8_t>(InflightState::WaitPubRec) ||
+                               *state == static_cast<std::uint8_t>(InflightState::WaitPubComp)));
+            if (*packet_id == 0 || !state_ok)
+                return false;
+
+            InflightEntry *e = session_inflight_add(s, *packet_id, qosFromWire(*qos), *retain != 0,
+                                                    viewOf(*topic), spanOf(*payload));
+            if (!e)
+                return false;
+            e->state = static_cast<InflightState>(*state);
+        }
+
+        auto queue_count = readU32(file);
+        if (!queue_count || *queue_count > MaxQueuedMessages)
+            return false;
+        for (std::uint32_t j = 0; j < *queue_count; j++) {
+            auto topic = readBlob(file);
+            auto payload = readBlob(file);
+            auto qos = readU8(file);
+            auto retain = readU8(file);
+            if (!topic || !payload || !qos || !retain || *qos < 1 || *qos > 2)
+                return false;
+            if (session_queue_push(s, viewOf(*topic), spanOf(*payload), qosFromWire(*qos),
+                                   *retain != 0) < 0)
+                return false;
+        }
+
+        auto incoming_count = readU32(file);
+        if (!incoming_count || *incoming_count > MaxIncomingQoS2)
+            return false;
+        for (std::uint32_t j = 0; j < *incoming_count; j++) {
+            auto packet_id = readU16(file);
+            auto retain = readU8(file);
+            auto topic = readBlob(file);
+            auto payload = readBlob(file);
+            if (!packet_id || !retain || !topic || !payload || *packet_id == 0)
+                return false;
+
+            IncomingQoS2Entry *in = session_incoming_qos2_add(s, *packet_id, *retain != 0,
+                                                              viewOf(*topic), spanOf(*payload));
+            if (!in)
+                return false;
+        }
+    }
+    return true;
+}
+
+bool loadState(std::FILE *file) {
+    char magic[8];
+    if (!readExact(file, magic, sizeof magic) ||
+        std::memcmp(magic, StateMagic.data(), sizeof magic) != 0)
+        return false;
+    auto version = readU32(file);
+    if (!version || (*version != 1 && *version != StateVersion))
+        return false;
+    return loadRetained(file) && loadSessions(file, *version);
+}
+
+} // namespace
+
+bool persistence_is_loading() {
+    return g_loading;
 }
 
 // 标记状态已变化。真正的序列化和磁盘写入由主循环的
 // persistence_tick() 与后台 writer 合并完成。
-void persistence_save(void) {
+void persistence_save() {
     if (!g_enabled || g_loading)
         return;
     g_dirty = true;
 }
 
-int persistence_is_dirty(void) {
-    return g_enabled && !g_loading &&
-           g_dirty.load();
+bool persistence_is_dirty() {
+    return g_enabled && !g_loading && g_dirty.load();
 }
 
 // 主循环定期调用：合并短时间内的多次修改，生成一份快照并交给
 // 后台线程。序列化仍在主线程完成，保证读到的是一致状态；fsync
 // 和文件写入不在主线程执行。
-void persistence_tick(uint64_t now_ms) {
-    if (!g_enabled || g_loading)
+void persistence_tick(edgemq::TimePoint now) {
+    if (!g_enabled || g_loading || !g_dirty.load())
         return;
-    if (!g_dirty.load())
-        return;
-    if (g_last_snapshot_ms != 0 &&
-        now_ms - g_last_snapshot_ms < PERSISTENCE_COALESCE_MS)
+    if (g_last_snapshot && now - *g_last_snapshot < PersistenceCoalesce)
         return;
 
-    uint8_t *buf = nullptr;
-    size_t len = 0;
-    if (build_snapshot(&buf, &len) < 0) {
+    auto snapshot = buildSnapshot();
+    if (!snapshot) {
         fprintf(stderr, "failed to serialize state\n");
         return;
     }
-    g_last_snapshot_ms = now_ms;
+    g_last_snapshot = now;
     g_dirty = false;
-
-    writer.submit(buf, len);
+    writer.submit(std::move(*snapshot));
 }
 
 // 停止后台线程，并同步写入最终状态。只在 Broker 正常退出时调用。
-void persistence_shutdown(void) {
+bool persistence_shutdown() {
     if (!g_enabled)
-        return;
+        return true;
 
     writer.stop();
     // 后台线程已经停止，主线程直接写最后一份完整状态。
-    persistence_write_now();
-    g_dirty = false;
-}
-
-// ==== 加载 ====
-
-static int load_retained(FILE *f) {
-    uint32_t count;
-    if (read_u32(f, &count) < 0 || count > MAX_RECORDS)
-        return -1;
-
-    for (uint32_t i = 0; i < count; i++) {
-        uint8_t *topic = nullptr;
-        uint8_t *payload = nullptr;
-        size_t topic_len = 0;
-        size_t payload_len = 0;
-        uint8_t qos;
-
-        if (read_blob(f, &topic, &topic_len) < 0 ||
-            read_blob(f, &payload, &payload_len) < 0 || read_u8(f, &qos) < 0 ||
-            qos > 2) {
-            free(topic);
-            free(payload);
-            return -1;
-        }
-
-        int rc = retained_store((const char *)topic, topic_len, payload,
-                                payload_len, qos);
-        free(topic);
-        free(payload);
-        if (rc < 0)
-            return -1;
-    }
-    return 0;
-}
-
-static int load_sessions(FILE *f, uint32_t version) {
-    uint32_t count;
-    if (read_u32(f, &count) < 0 || count > MAX_RECORDS)
-        return -1;
-
-    for (uint32_t i = 0; i < count; i++) {
-        char client_id[MAX_CLIENT_ID_LEN];
-        uint16_t keep_alive;
-        uint16_t next_packet_id;
-        uint64_t offline_since_ms = 0;
-
-        if (read_string(f, client_id, sizeof(client_id)) < 0 ||
-            read_u16(f, &keep_alive) < 0 ||
-            read_u16(f, &next_packet_id) < 0)
-            return -1;
-        if (version >= 2 && read_u64(f, &offline_since_ms) < 0)
-            return -1;
-
-        session_t *s = session_create(client_id, 0, keep_alive);
-        if (!s)
-            return -1;
-        s->next_packet_id = next_packet_id ? next_packet_id : 1;
-        // 旧格式没有这个字段；保存时在线（0）的会话重启后从当前时刻开始计时。
-        s->offline_since_ms =
-            offline_since_ms ? offline_since_ms : session_wall_now_ms();
-
-        uint32_t sub_count;
-        if (read_u32(f, &sub_count) < 0 || sub_count > MAX_RECORDS)
-            return -1;
-        for (uint32_t j = 0; j < sub_count; j++) {
-            char filter[MAX_FILTER_LEN];
-            uint8_t qos;
-            if (read_string(f, filter, sizeof(filter)) < 0 ||
-                read_u8(f, &qos) < 0 || qos > 2)
-                return -1;
-            if (subscription_add(s, filter, qos) < 0)
-                return -1;
-        }
-
-        uint32_t inflight_count;
-        if (read_u32(f, &inflight_count) < 0 ||
-            inflight_count > MAX_INFLIGHT)
-            return -1;
-        for (uint32_t j = 0; j < inflight_count; j++) {
-            uint16_t packet_id;
-            uint8_t qos, state, retain;
-            uint8_t *topic = nullptr;
-            uint8_t *payload = nullptr;
-            size_t topic_len = 0;
-            size_t payload_len = 0;
-
-            if (read_u16(f, &packet_id) < 0 || read_u8(f, &qos) < 0 ||
-                read_u8(f, &state) < 0 || read_u8(f, &retain) < 0 ||
-                read_blob(f, &topic, &topic_len) < 0 ||
-                read_blob(f, &payload, &payload_len) < 0) {
-                free(topic);
-                free(payload);
-                return -1;
-            }
-
-            int state_ok = (qos == 1 && state == INFLIGHT_WAIT_PUBACK) ||
-                           (qos == 2 && (state == INFLIGHT_WAIT_PUBREC ||
-                                         state == INFLIGHT_WAIT_PUBCOMP));
-            if (packet_id == 0 || !state_ok) {
-                free(topic);
-                free(payload);
-                return -1;
-            }
-
-            inflight_entry_t *e =
-                session_inflight_add(s, packet_id, qos, retain,
-                                     (const char *)topic, topic_len, payload,
-                                     payload_len);
-            free(topic);
-            free(payload);
-            if (!e)
-                return -1;
-            e->state = state;
-        }
-
-        uint32_t queue_count;
-        if (read_u32(f, &queue_count) < 0 || queue_count > MAX_QUEUED_MESSAGES)
-            return -1;
-        for (uint32_t j = 0; j < queue_count; j++) {
-            uint8_t *topic = nullptr;
-            uint8_t *payload = nullptr;
-            size_t topic_len = 0;
-            size_t payload_len = 0;
-            uint8_t qos, retain;
-
-            if (read_blob(f, &topic, &topic_len) < 0 ||
-                read_blob(f, &payload, &payload_len) < 0 ||
-                read_u8(f, &qos) < 0 || read_u8(f, &retain) < 0 ||
-                qos < 1 || qos > 2) {
-                free(topic);
-                free(payload);
-                return -1;
-            }
-
-            int rc = session_queue_push(s, (const char *)topic, topic_len,
-                                        payload, payload_len, qos, retain);
-            free(topic);
-            free(payload);
-            if (rc < 0)
-                return -1;
-        }
-
-        uint32_t incoming_count;
-        if (read_u32(f, &incoming_count) < 0 ||
-            incoming_count > MAX_INCOMING_QOS2)
-            return -1;
-        for (uint32_t j = 0; j < incoming_count; j++) {
-            uint16_t packet_id;
-            uint8_t retain;
-            uint8_t *topic = nullptr;
-            uint8_t *payload = nullptr;
-            size_t topic_len = 0;
-            size_t payload_len = 0;
-
-            if (read_u16(f, &packet_id) < 0 || read_u8(f, &retain) < 0 ||
-                read_blob(f, &topic, &topic_len) < 0 ||
-                read_blob(f, &payload, &payload_len) < 0) {
-                free(topic);
-                free(payload);
-                return -1;
-            }
-
-            incoming_qos2_entry_t *in = session_incoming_qos2_add(
-                s, packet_id, retain, (const char *)topic, topic_len, payload,
-                payload_len);
-            free(topic);
-            free(payload);
-            if (!in || packet_id == 0)
-                return -1;
-        }
-    }
-    return 0;
-}
-
-static int load_state(FILE *f) {
-    char magic[8];
-    uint32_t version;
-    if (fread(magic, 1, sizeof(magic), f) != sizeof(magic) ||
-        memcmp(magic, STATE_MAGIC, sizeof(magic)) != 0)
-        return -1;
-    if (read_u32(f, &version) < 0 || (version != 1 && version != STATE_VERSION))
-        return -1;
-    if (load_retained(f) < 0)
-        return -1;
-    if (load_sessions(f, version) < 0)
-        return -1;
-    return 0;
+    const bool ok = persistenceWriteNow();
+    g_dirty = !ok;
+    return ok;
 }
 
 void persistence_init(const char *path) {
-    g_enabled = 0;
-    g_loading = 0;
-    g_path[0] = '\0';
+    g_enabled = false;
+    g_loading = false;
+    g_path.clear();
+    g_dirty = false;
+    g_last_snapshot.reset();
 
     if (!path || !*path)
         return;
-    if (strlen(path) >= sizeof(g_path) - 5) {
+    if (std::strlen(path) >= MaxPathLen - 5) {
         fprintf(stderr, "state path too long, persistence disabled\n");
         return;
     }
-    snprintf(g_path, sizeof(g_path), "%s", path);
-    g_enabled = 1;
-    g_loading = 1;
+    g_path = path;
+    g_enabled = true;
+    g_loading = true;
 
-    FILE *f = fopen(g_path, "rb");
-    if (!f) {
-        g_loading = 0;
+    FilePtr file(std::fopen(g_path.c_str(), "rb"));
+    if (!file) {
+        g_loading = false;
         if (errno != ENOENT)
             perror("open state");
     } else {
-        int rc = load_state(f);
-        fclose(f);
+        bool loaded = false;
+        try {
+            loaded = loadState(file.get());
+        } catch (const std::bad_alloc &) {
+            loaded = false;
+        }
+        file.reset();
 
-        if (rc < 0) {
-            fprintf(stderr, "state file '%s' is corrupt, starting empty\n",
-                    g_path);
+        if (!loaded) {
+            fprintf(stderr, "state file '%s' is corrupt, starting empty\n", g_path.c_str());
             session_clear_all();
             retained_clear_all();
-            g_loading = 0;
+            g_loading = false;
             // 启动后台线程前先写回一个合法的空状态。
-            persistence_write_now();
+            persistenceWriteNow();
         } else {
-            g_loading = 0;
+            g_loading = false;
         }
     }
 
-    writer.start();
+    writer.start(brokerState());
 }
+
+} // namespace edgemq

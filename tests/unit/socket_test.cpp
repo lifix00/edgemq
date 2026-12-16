@@ -1,8 +1,8 @@
 #include "edgemq/net/socket.hpp"
 
 #include <cerrno>
-#include <gtest/gtest.h>
 #include <fcntl.h>
+#include <gtest/gtest.h>
 #include <sys/socket.h>
 #include <type_traits>
 
@@ -48,4 +48,44 @@ TEST(SocketTest, NonBlockingModeCanBeToggled) {
     EXPECT_NE(::fcntl(first.fd(), F_GETFL) & O_NONBLOCK, 0);
     first.setNonBlocking(false);
     EXPECT_EQ(::fcntl(first.fd(), F_GETFL) & O_NONBLOCK, 0);
+}
+
+using edgemq::UniqueFd;
+static_assert(!std::is_copy_constructible_v<UniqueFd>);
+static_assert(!std::is_copy_assignable_v<UniqueFd>);
+static_assert(std::is_nothrow_move_constructible_v<UniqueFd>);
+static_assert(std::is_nothrow_move_assignable_v<UniqueFd>);
+
+TEST(UniqueFdTest, ResetWithSameDescriptorKeepsItOpen) {
+    int raw = ::open("/dev/null", O_RDONLY);
+    ASSERT_GE(raw, 0);
+    UniqueFd owner(raw);
+    owner.reset(raw);
+    EXPECT_EQ(owner.get(), raw);
+    EXPECT_TRUE(static_cast<bool>(owner));
+    EXPECT_NE(::fcntl(raw, F_GETFD), -1);
+}
+
+TEST(UniqueFdTest, ReleaseTransfersOwnershipWithoutClosing) {
+    int raw = ::open("/dev/null", O_RDONLY);
+    ASSERT_GE(raw, 0);
+    UniqueFd owner(raw);
+    int released = owner.release();
+    EXPECT_EQ(released, raw);
+    EXPECT_EQ(owner.get(), -1);
+    EXPECT_FALSE(static_cast<bool>(owner));
+    EXPECT_NE(::fcntl(released, F_GETFD), -1);
+    ::close(released);
+}
+
+TEST(UniqueFdTest, ResetNewDescriptorClosesOld) {
+    int old_fd = ::open("/dev/null", O_RDONLY);
+    int new_fd = ::open("/dev/null", O_RDONLY);
+    ASSERT_GE(old_fd, 0);
+    ASSERT_GE(new_fd, 0);
+    UniqueFd owner(old_fd);
+    owner.reset(new_fd);
+    EXPECT_EQ(owner.get(), new_fd);
+    EXPECT_TRUE(closed(old_fd));
+    EXPECT_NE(::fcntl(new_fd, F_GETFD), -1);
 }

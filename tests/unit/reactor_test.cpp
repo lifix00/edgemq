@@ -1,14 +1,14 @@
-#include "edgemq/ems/gateway.hpp"
-#include "edgemq/broker/retained.hpp"
-#include "edgemq/broker/server.hpp"
-#include "edgemq/broker/connection.hpp"
 #include "edgemq/broker/config.hpp"
-#include "edgemq/broker/subscription.hpp"
+#include "edgemq/broker/connection.hpp"
 #include "edgemq/broker/metrics.hpp"
 #include "edgemq/broker/mqtt.hpp"
+#include "edgemq/broker/retained.hpp"
+#include "edgemq/broker/server.hpp"
+#include "edgemq/broker/subscription.hpp"
+#include "edgemq/ems/gateway.hpp"
 #include <gtest/gtest.h>
-#include <shared_mutex>
 #include <poll.h>
+#include <shared_mutex>
 #include <sys/socket.h>
 
 using namespace edgemq;
@@ -24,12 +24,14 @@ TEST(BufferTest, ReusesPrefixAndRejectsOverflow) {
 }
 
 TEST(TimerTest, SkipsMissedPeriodsAndHonorsDisabledTimer) {
-    Timer t(10);
-    EXPECT_FALSE(t.due(11, 0));
-    EXPECT_FALSE(t.due(19, 10));
-    EXPECT_TRUE(t.due(20, 10));
-    EXPECT_TRUE(t.due(99, 10));
-    EXPECT_FALSE(t.due(100, 10));
+    using namespace std::chrono_literals;
+    const auto base = TimePoint{100ms};
+    Timer t(base);
+    EXPECT_FALSE(t.due(base + 1ms, 0ms));
+    EXPECT_FALSE(t.due(base + 9ms, 10ms));
+    EXPECT_TRUE(t.due(base + 10ms, 10ms));
+    EXPECT_TRUE(t.due(base + 89ms, 10ms));
+    EXPECT_FALSE(t.due(base + 90ms, 10ms));
 }
 
 TEST(RoutingTest, IndependentSessionAndTrieInstances) {
@@ -54,7 +56,7 @@ struct TwoLoops : testing::Test {
     EventLoop first{state}, second{state};
     Socket sub{-1}, pub{-1};
 
-    void attach(EventLoop& loop, Socket& peer, uint8_t id) {
+    void attach(EventLoop &loop, Socket &peer, uint8_t id) {
         int pair[2];
         ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, pair), 0);
         peer = Socket(pair[0]);
@@ -67,9 +69,10 @@ struct TwoLoops : testing::Test {
             metrics_connection_opened();
             loop.attach(*c);
         }
-        exchangePacket(peer, {0x10,13,0,4,'M','Q','T','T',4,2,0,60,0,1,id}, {0x20,2,0,0});
+        exchangePacket(peer, {0x10, 13, 0, 4, 'M', 'Q', 'T', 'T', 4, 2, 0, 60, 0, 1, id},
+                       {0x20, 2, 0, 0});
     }
-    void exchangePacket(Socket& peer, std::initializer_list<uint8_t> request,
+    void exchangePacket(Socket &peer, std::initializer_list<uint8_t> request,
                         std::initializer_list<uint8_t> response) {
         if (request.size())
             ASSERT_EQ(write(peer.fd(), request.begin(), request.size()), (ssize_t)request.size());
@@ -84,7 +87,8 @@ struct TwoLoops : testing::Test {
     void TearDown() override {
         first.stop();
         second.stop();
-        for (auto *c = connection_first(); c; c = connection_next(c)) connection_mark_dead(c);
+        for (auto *c = connection_first(); c; c = connection_next(c))
+            connection_mark_dead(c);
         connection_reap_dead();
         session_clear_all();
     }
@@ -94,12 +98,12 @@ TEST_F(TwoLoops, IndependentPublishAndDeliveryProgressUnderRoutingReadLock) {
     config_defaults();
     ASSERT_NO_FATAL_FAILURE(attach(first, sub, 's'));
     ASSERT_NO_FATAL_FAILURE(attach(second, pub, 'p'));
-    ASSERT_NO_FATAL_FAILURE(exchangePacket(sub, {0x82,6,0,1,0,1,'a',0}, {0x90,3,0,1,0}));
+    ASSERT_NO_FATAL_FAILURE(exchangePacket(sub, {0x82, 6, 0, 1, 0, 1, 'a', 0}, {0x90, 3, 0, 1, 0}));
 
     // Another reader must not exclude either the publisher or the subscriber.
     std::shared_lock reader(state.mutex);
-    ASSERT_NO_FATAL_FAILURE(exchangePacket(pub, {0x32,6,0,1,'a',0,1,'x'}, {0x40,2,0,1}));
-    ASSERT_NO_FATAL_FAILURE(exchangePacket(sub, {}, {0x30,4,0,1,'a','x'}));
+    ASSERT_NO_FATAL_FAILURE(exchangePacket(pub, {0x32, 6, 0, 1, 'a', 0, 1, 'x'}, {0x40, 2, 0, 1}));
+    ASSERT_NO_FATAL_FAILURE(exchangePacket(sub, {}, {0x30, 4, 0, 1, 'a', 'x'}));
 }
 
 TEST_F(TwoLoops, ForeignDeliveryIsBoundedAndDoesNotTouchTheOwnerBuffer) {
@@ -109,9 +113,13 @@ TEST_F(TwoLoops, ForeignDeliveryIsBoundedAndDoesNotTouchTheOwnerBuffer) {
     auto *c = session_find("s")->conn;
     g_config.max_write_buffer = 6;
     const uint8_t value = 'x';
-    ASSERT_EQ(mqtt_send_publish_qos0(c, "a", 1, &value, 1, 0, 0), 0);
+    ASSERT_EQ(mqtt_send_publish(
+                  c, {"a", std::span<const uint8_t>{&value, 1}, QoS::AtMostOnce, false, false, 0}),
+              0);
     EXPECT_EQ(c->output.size(), 0u);
-    EXPECT_LT(mqtt_send_publish_qos0(c, "a", 1, &value, 1, 0, 0), 0);
+    EXPECT_LT(mqtt_send_publish(
+                  c, {"a", std::span<const uint8_t>{&value, 1}, QoS::AtMostOnce, false, false, 0}),
+              0);
 }
 
 TEST_F(TwoLoops, RetiredInboxCannotReachReplacementChannel) {
@@ -122,46 +130,49 @@ TEST_F(TwoLoops, RetiredInboxCannotReachReplacementChannel) {
         auto *c = session_find("s")->conn;
         const auto id = c->channel.id;
         const uint8_t value = 'x';
-        ASSERT_EQ(mqtt_send_publish_qos0(c, "a", 1, &value, 1, 0, 0), 0);
+        ASSERT_EQ(mqtt_send_publish(c, {"a", std::span<const uint8_t>{&value, 1}, QoS::AtMostOnce,
+                                        false, false, 0}),
+                  0);
         connection_mark_dead(c);
         connection_reap_dead();
         EXPECT_EQ(first.lookup(id), nullptr);
     }
     ASSERT_NO_FATAL_FAILURE(attach(first, sub, 's'));
-    ASSERT_NO_FATAL_FAILURE(exchangePacket(sub, {0xc0,0}, {0xd0,0}));
+    ASSERT_NO_FATAL_FAILURE(exchangePacket(sub, {0xc0, 0}, {0xd0, 0}));
 }
 
 TEST_F(TwoLoops, MixedQosAndControlPacketsPreserveDeliveryOrder) {
     config_defaults();
     ASSERT_NO_FATAL_FAILURE(attach(first, sub, 's'));
     ASSERT_NO_FATAL_FAILURE(attach(second, pub, 'p'));
-    ASSERT_NO_FATAL_FAILURE(exchangePacket(sub, {0x82,6,0,1,0,1,'a',1}, {0x90,3,0,1,1}));
+    ASSERT_NO_FATAL_FAILURE(exchangePacket(sub, {0x82, 6, 0, 1, 0, 1, 'a', 1}, {0x90, 3, 0, 1, 1}));
     // A staged QoS 0 delivery precedes a session-locked QoS 1, then a
     // retained publish forces the dispatch to revalidate the channel ID.
-    ASSERT_NO_FATAL_FAILURE(exchangePacket(pub, {
-        0x30,4,0,1,'a','x', 0x32,6,0,1,'a',0,7,'y',
-        0x33,6,0,1,'a',0,8,'z', 0xc0,0
-    }, {0x40,2,0,7, 0x40,2,0,8, 0xd0,0}));
-    ASSERT_NO_FATAL_FAILURE(exchangePacket(sub, {}, {
-        0x30,4,0,1,'a','x', 0x32,6,0,1,'a',0,1,'y', 0x32,6,0,1,'a',0,2,'z'
-    }));
+    ASSERT_NO_FATAL_FAILURE(exchangePacket(pub,
+                                           {0x30, 4,   0,    1, 'a', 'x', 0x32, 6, 0, 1,   'a',  0,
+                                            7,    'y', 0x33, 6, 0,   1,   'a',  0, 8, 'z', 0xc0, 0},
+                                           {0x40, 2, 0, 7, 0x40, 2, 0, 8, 0xd0, 0}));
+    ASSERT_NO_FATAL_FAILURE(
+        exchangePacket(sub, {}, {0x30, 4, 0,   1,    'a', 'x', 0x32, 6,   0, 1, 'a',
+                                 0,    1, 'y', 0x32, 6,   0,   1,    'a', 0, 2, 'z'}));
 }
 
 TEST_F(TwoLoops, OrderedCrossThreadDelivery) {
     config_defaults();
     ASSERT_NO_FATAL_FAILURE(attach(first, sub, 's'));
     ASSERT_NO_FATAL_FAILURE(attach(second, pub, 'p'));
-    ASSERT_NO_FATAL_FAILURE(exchangePacket(sub, {0x82,6,0,1,0,1,'a',0}, {0x90,3,0,1,0}));
+    ASSERT_NO_FATAL_FAILURE(exchangePacket(sub, {0x82, 6, 0, 1, 0, 1, 'a', 0}, {0x90, 3, 0, 1, 0}));
     for (uint8_t i = 1; i <= 20; ++i)
-        ASSERT_NO_FATAL_FAILURE(exchangePacket(pub, {0x32,6,0,1,'a',0,i,i}, {0x40,2,0,i}));
+        ASSERT_NO_FATAL_FAILURE(
+            exchangePacket(pub, {0x32, 6, 0, 1, 'a', 0, i, i}, {0x40, 2, 0, i}));
     for (uint8_t i = 1; i <= 20; ++i)
-        ASSERT_NO_FATAL_FAILURE(exchangePacket(sub, {}, {0x30,4,0,1,'a',i}));
+        ASSERT_NO_FATAL_FAILURE(exchangePacket(sub, {}, {0x30, 4, 0, 1, 'a', i}));
 }
-}
-
+} // namespace
 
 TEST(Gateway, ChecksModbusEnvelopeAndDecodesSignedRegisters) {
-    uint8_t frame[]{0,1,0,0,0,17,1,3,14,20,0,255,131,2,73,3,12,3,197,255,192,19,136};
+    uint8_t frame[]{0,   1, 0,  0, 0,  17, 1,   3,   14,  20, 0,  255,
+                    131, 2, 73, 3, 12, 3,  197, 255, 192, 19, 136};
     auto s = ems::decode(frame, 1);
     EXPECT_DOUBLE_EQ(s.temperature, 58.5);
     EXPECT_DOUBLE_EQ(s.current, -12.5);
@@ -177,7 +188,8 @@ TEST_F(TwoLoops, ModbusToBrokerWithRetainedAlarm) {
     int pair[2];
     ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, pair), 0);
     Socket source(pair[0]), device(pair[1]);
-    uint8_t response[]{0,1,0,0,0,17,1,3,14,20,0,255,131,2,73,3,12,3,197,255,192,19,136};
+    uint8_t response[]{0,   1, 0,  0, 0,  17, 1,   3,   14,  20, 0,  255,
+                       131, 2, 73, 3, 12, 3,  197, 255, 192, 19, 136};
     ASSERT_EQ(write(device.fd(), response, sizeof response), 23);
     auto sample = ems::acquire(source.fd(), 1);
     uint8_t request[12];
@@ -195,12 +207,12 @@ TEST_F(TwoLoops, ModbusToBrokerWithRetainedAlarm) {
         metrics_connection_opened();
         second.attach(*c);
     }
-    timeval timeout{2,0};
+    timeval timeout{2, 0};
     ASSERT_EQ(setsockopt(pub.fd(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout), 0);
     ASSERT_NO_THROW(ems::publish(pub.fd(), sample));
     std::lock_guard lock(state.mutex);
     ASSERT_EQ(retained_count(), 2);
-    const auto& alarm = retained_messages().back();
+    const auto &alarm = retained_messages().back();
     EXPECT_EQ(alarm.topic, "ems/station01/alarm");
     EXPECT_EQ(std::string(alarm.payload.begin(), alarm.payload.end()), "high_temperature");
     retained_clear_all();

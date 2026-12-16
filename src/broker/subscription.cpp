@@ -1,56 +1,63 @@
-#include "edgemq/broker/state.hpp"
-#include <new>
 #include "edgemq/broker/subscription.hpp"
 #include "edgemq/broker/config.hpp"
 #include "edgemq/broker/connection.hpp"
 #include "edgemq/broker/metrics.hpp"
 #include "edgemq/broker/mqtt.hpp"
 #include "edgemq/broker/persistence.hpp"
+#include "edgemq/broker/state.hpp"
 #include "edgemq/broker/topic_trie.hpp"
 
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <new>
+#include <string>
+
+namespace edgemq {
 
 // ==== 初始化/遍历 ====
 
-void subscription_init(void) {
+void subscription_init() {
     brokerState().trie.topic_trie_init();
     brokerState().head = nullptr;
     brokerState().tail = nullptr;
     brokerState().count = 0;
 }
 
-subscription_t *subscription_first(void) { return brokerState().head; }
+Subscription *subscription_first() {
+    return brokerState().head;
+}
 
-subscription_t *subscription_next(subscription_t *s) {
+Subscription *subscription_next(Subscription *s) {
     return s ? s->next : nullptr;
 }
 
-subscription_t *subscription_session_first(session_t *s) {
+Subscription *subscription_session_first(Session *s) {
     return s ? s->subscriptions : nullptr;
 }
 
-subscription_t *subscription_session_next(subscription_t *s) {
+Subscription *subscription_session_next(Subscription *s) {
     return s ? s->session_next : nullptr;
 }
 
-int subscription_count(void) { return brokerState().count; }
+int subscription_count() {
+    return brokerState().count;
+}
 
 // ==== 添加/删除 ====
 
-int subscription_add(session_t *sess, const char *filter, uint8_t qos) {
-    if (!sess || !filter)
+int subscription_add(Session *sess, std::string_view filter, QoS qos) {
+    if (!sess)
         return -1;
 
-    size_t len = strlen(filter);
-    if (len == 0 || len >= MAX_FILTER_LEN)
+    const size_t len = filter.size();
+    if (len == 0 || len >= MaxFilterLen)
         return -1;
-
-    // 幂等：同一（session, filter）只更新 QoS
-    topic_node_t *node = brokerState().trie.topic_trie_find(filter);
+    // trie 接口保持 C 字符串；订阅不是热路径，构造临时 key 即可。
+    const std::string key(filter);
+    TopicNode *node = brokerState().trie.topic_trie_find(key.c_str());
     if (node) {
-        for (subscription_t *s = node->subscribers; s; s = s->node_next) {
+        for (Subscription *s = node->subscribers; s; s = s->node_next) {
             if (s->session == sess) {
                 s->qos = qos;
                 session_touch(sess);
@@ -60,61 +67,61 @@ int subscription_add(session_t *sess, const char *filter, uint8_t qos) {
     }
 
     if (!persistence_is_loading() && g_config.max_subscriptions > 0 &&
-        sess->subscription_count >= (size_t)g_config.max_subscriptions) {
-        fprintf(stderr, "session '%s' subscription limit reached (%d)\n",
-                sess->client_id, g_config.max_subscriptions);
+        sess->subscription_count >= static_cast<size_t>(g_config.max_subscriptions)) {
+        fprintf(stderr, "session '%s' subscription limit reached (%d)\n", sess->client_id,
+                g_config.max_subscriptions);
         return -1;
     }
 
-    subscription_t *s = new (std::nothrow) subscription_t{};
+    auto s = std::unique_ptr<Subscription>(new (std::nothrow) Subscription{});
     if (!s)
         return -1;
-    memcpy(s->topic_filter, filter, len + 1);
+    memcpy(s->topic_filter, filter.data(), len);
+    s->topic_filter[len] = '\0';
     s->session = sess;
     s->qos = qos;
 
     if (!node) {
-        node = brokerState().trie.topic_trie_find_or_create(filter);
-        if (!node) {
-            delete s;
+        node = brokerState().trie.topic_trie_find_or_create(key.c_str());
+        if (!node)
             return -1;
-        }
     }
     s->node = node;
 
     // 挂到 trie 节点的订阅者链表
     s->node_next = node->subscribers;
-    node->subscribers = s;
+    node->subscribers = s.get();
 
     // 挂到全局链表尾部（顺序稳定，便于持久化）
     s->prev = brokerState().tail;
     s->next = nullptr;
     if (brokerState().tail)
-        brokerState().tail->next = s;
+        brokerState().tail->next = s.get();
     else
-        brokerState().head = s;
-    brokerState().tail = s;
+        brokerState().head = s.get();
+    brokerState().tail = s.get();
 
     // 挂到会话的订阅链表头部
     s->session_next = sess->subscriptions;
     s->session_prev = nullptr;
     if (sess->subscriptions)
-        sess->subscriptions->session_prev = s;
-    sess->subscriptions = s;
+        sess->subscriptions->session_prev = s.get();
+    sess->subscriptions = s.get();
     sess->subscription_count++;
 
     brokerState().count++;
     session_touch(sess);
+    s.release();
     return 0;
 }
 
-// 从三个链表和 trie 中摘除一条订阅，并回收空节点；不 free victim
-static void detach_subscription(subscription_t *victim) {
-    session_t *sess = victim->session;
-    topic_node_t *node = victim->node;
+// 从三个链表和 trie 中摘除一条订阅，并回收空节点；不 delete victim
+static void detach_subscription(Subscription *victim) {
+    Session *sess = victim->session;
+    TopicNode *node = victim->node;
 
     if (node) {
-        subscription_t **pp = &node->subscribers;
+        Subscription **pp = &node->subscribers;
         while (*pp && *pp != victim)
             pp = &(*pp)->node_next;
         if (*pp)
@@ -147,12 +154,12 @@ static void detach_subscription(subscription_t *victim) {
         brokerState().trie.topic_trie_prune(node);
 }
 
-void subscription_remove_all(session_t *sess) {
+void subscription_remove_all(Session *sess) {
     if (!sess)
         return;
 
     while (sess->subscriptions) {
-        subscription_t *victim = sess->subscriptions;
+        Subscription *victim = sess->subscriptions;
         detach_subscription(victim);
         delete victim;
     }
@@ -161,16 +168,17 @@ void subscription_remove_all(session_t *sess) {
         persistence_save();
 }
 
-int subscription_remove(session_t *sess, const char *filter) {
-    if (!sess || !filter)
+int subscription_remove(Session *sess, std::string_view filter) {
+    if (!sess || filter.empty())
         return 0;
 
-    topic_node_t *node = brokerState().trie.topic_trie_find(filter);
+    const std::string key(filter);
+    TopicNode *node = brokerState().trie.topic_trie_find(key.c_str());
     if (!node)
         return 0;
 
-    subscription_t *victim = nullptr;
-    for (subscription_t *s = node->subscribers; s; s = s->node_next) {
+    Subscription *victim = nullptr;
+    for (Subscription *s = node->subscribers; s; s = s->node_next) {
         if (s->session == sess) {
             victim = s;
             break;
@@ -187,11 +195,11 @@ int subscription_remove(session_t *sess, const char *filter) {
 
 // ==== filter 校验与字符串匹配（retained 仍在使用）====
 
-bool topic_filter_valid(const char *filter) {
-    if (!filter || !*filter)
+bool topic_filter_valid(std::string_view filter) {
+    if (filter.empty())
         return false;
 
-    size_t len = strlen(filter);
+    const size_t len = filter.size();
     for (size_t i = 0; i < len; i++) {
         if (filter[i] == '#') {
             // # 必须是最后一个字符
@@ -211,97 +219,75 @@ bool topic_filter_valid(const char *filter) {
     return true;
 }
 
-bool topic_filter_valid_len(const char *filter, size_t len) {
-    if (!filter || len == 0)
-        return false;
-    for (size_t i = 0; i < len; i++) {
-        if (filter[i] == '#') {
-            if (i != len - 1)
-                return false;
-            if (i > 0 && filter[i - 1] != '/')
-                return false;
-        } else if (filter[i] == '+') {
-            if (i > 0 && filter[i - 1] != '/')
-                return false;
-            if (i + 1 < len && filter[i + 1] != '/')
-                return false;
+bool topic_matches(std::string_view filter, std::string_view topic) {
+    // 按 '/' 分层；空字符串可能是“没有下一层”，也可能是“空层”（如 "a/"）。
+    struct LevelCursor {
+        std::string_view rest;
+        bool has_level{true};
+
+        std::string_view level() const {
+            if (rest.empty())
+                return {};
+            const size_t slash = rest.find('/');
+            return rest.substr(0, slash == std::string_view::npos ? rest.size() : slash);
         }
+        void advance() {
+            if (!has_level)
+                return;
+            const size_t slash = rest.find('/');
+            if (slash == std::string_view::npos) {
+                rest = {};
+                has_level = false;
+            } else {
+                rest.remove_prefix(slash + 1);
+            }
+        }
+    };
+
+    LevelCursor f{filter};
+    LevelCursor t{topic};
+
+    for (;;) {
+        if (!f.has_level)
+            return !t.has_level;
+
+        const std::string_view flevel = f.level();
+        if (flevel == "#")
+            return f.rest.size() == 1; // # 必须是最后一层
+        if (!t.has_level)
+            return false;
+
+        const std::string_view tlevel = t.level();
+        if (flevel != "+" && flevel != tlevel)
+            return false;
+
+        f.advance();
+        t.advance();
     }
-    return true;
-}
-
-bool topic_matches(const char *filter, const char *topic) {
-    const char *f = filter;
-    const char *t = topic;
-
-    while (*f) {
-        // # 必须是最后一层
-        if (*f == '#') {
-            return f[1] == '\0'; // # 后面不能再有内容
-        }
-
-        const char *f_end = strchr(f, '/');
-        const char *t_end = strchr(t, '/');
-        size_t f_len = f_end ? (size_t)(f_end - f) : strlen(f);
-        size_t t_len = t_end ? (size_t)(t_end - t) : strlen(t);
-
-        if (f_len == 1 && *f == '+') {
-            // + 匹配任意一层，但 topic 必须有这一层（t 不能已结束）
-            // 如果 t 已经结束（*t == '\0' 且没有 t_end），+ 不匹配
-            if (*t == '\0' && !t_end)
-                return false;
-        } else {
-            if (f_len != t_len || memcmp(f, t, f_len) != 0)
-                return false;
-        }
-
-        // 移动 f
-        if (f_end) {
-            f = f_end + 1;
-            // 如果下一层是 #，当前层匹配完就整体成功
-            if (*f == '#' && f[1] == '\0')
-                return true;
-        } else {
-            f += f_len;
-        }
-
-        // 移动 t
-        if (t_end)
-            t = t_end + 1;
-        else
-            t += t_len;
-    }
-
-    return *t == '\0';
 }
 
 // ==== 投递 ====
 
-int subscription_deliver_to_session(session_t *sess, const char *topic,
-                                    size_t topic_len, const uint8_t *payload,
-                                    size_t payload_len, uint8_t qos,
-                                    uint8_t retain) {
+int subscription_deliver_to_session(Session *sess, std::string_view topic,
+                                    std::span<const std::uint8_t> payload, QoS qos, bool retain) {
     // QoS 0 only reads routing state. Other deliveries mutate inflight/offline state.
     std::unique_lock delivery(sess->deliveryMutex, std::defer_lock);
-    if (qos) delivery.lock();
-    connection_t *c = sess->conn;
+    if (qos != QoS::AtMostOnce)
+        delivery.lock();
+    TcpConnection *c = sess->conn;
     // 离线（或已被接管、等待回收）的会话：QoS0 丢弃，QoS1/QoS2 持久会话入队
     if (!c || c->dead) {
-        if (qos >= 1 && !sess->clean_session) {
-            if (session_queue_push(sess, topic, topic_len, payload, payload_len,
-                                   qos, retain) == 0) {
+        if (qos != QoS::AtMostOnce && !sess->clean_session) {
+            if (session_queue_push(sess, topic, payload, qos, retain) == 0)
                 return 1;
-            }
-            fprintf(stderr, "session '%s' offline queue full, drop message\n",
-                    sess->client_id);
+            fprintf(stderr, "session '%s' offline queue full, drop message\n", sess->client_id);
         }
         metrics_message_dropped();
         return 0;
     }
 
-    if (qos == 0) {
-        if (mqtt_send_publish_qos0(c, topic, topic_len, payload, payload_len,
-                                   retain, 0) < 0) {
+    if (qos == QoS::AtMostOnce) {
+        if (mqtt_send_publish(c, {topic, payload, qos, retain, false, 0}) < 0) {
             metrics_message_dropped();
             return 0;
         }
@@ -312,32 +298,21 @@ int subscription_deliver_to_session(session_t *sess, const char *topic,
     // QoS1/QoS2：为会话分配 packet id，登记 inflight 后发送。
     // 本函数只负责发送，不等待确认；PUBACK/PUBREC/PUBCOMP 由 mqtt.cpp
     // 的 handle_* 处理，超时重传由 mqtt_retransmit_all 负责。
-    uint16_t packet_id = session_alloc_packet_id(sess);
+    std::uint16_t packet_id = session_alloc_packet_id(sess);
     if (packet_id == 0) {
-        fprintf(stderr, "fd=%d inflight table full, drop qos%u msg\n", c->fd,
-                qos);
+        fprintf(stderr, "fd=%d inflight table full, drop qos%u msg\n", c->fd(), wireValue(qos));
         metrics_message_dropped();
         return 0;
     }
 
-    inflight_entry_t *e =
-        session_inflight_add(sess, packet_id, qos, retain, topic, topic_len,
-                             payload, payload_len);
+    InflightEntry *e = session_inflight_add(sess, packet_id, qos, retain, topic, payload);
     if (!e) {
-        fprintf(stderr, "fd=%d out of memory for inflight msg\n", c->fd);
+        fprintf(stderr, "fd=%d out of memory for inflight msg\n", c->fd());
         metrics_message_dropped();
         return 0;
     }
 
-    int rc;
-    if (qos == 2) {
-        rc = mqtt_send_publish_qos2(c, topic, topic_len, payload, payload_len,
-                                    retain, 0, packet_id);
-    } else {
-        rc = mqtt_send_publish_qos1(c, topic, topic_len, payload, payload_len,
-                                    retain, 0, packet_id);
-    }
-    if (rc < 0) {
+    if (mqtt_send_publish(c, {e->topic, e->payload, qos, retain, false, packet_id}) < 0) {
         session_inflight_remove(sess, packet_id);
         metrics_message_dropped();
         return 0;
@@ -346,47 +321,39 @@ int subscription_deliver_to_session(session_t *sess, const char *topic,
     return 1;
 }
 
-typedef struct {
-    const char *topic; // 完整 topic，投递时使用（不能用匹配游标）
-    size_t topic_len;
-    const uint8_t *payload;
-    size_t payload_len;
-    uint8_t qos;
-    uint8_t retain;
-} deliver_ctx_t;
+namespace {
+struct DeliverContext {
+    std::string_view topic; // 完整 topic，投递时使用（不能用匹配游标）
+    std::span<const std::uint8_t> payload;
+    QoS qos;
+    bool retain;
+};
 
-static int deliver_subscribers(subscription_t *subs,
-                               const deliver_ctx_t *ctx) {
+int deliver_subscribers(Subscription *subs, const DeliverContext *ctx) {
     int delivered = 0;
-    for (subscription_t *sub = subs; sub; sub = sub->node_next) {
+    for (Subscription *sub = subs; sub; sub = sub->node_next) {
         // 投递 QoS = min(pub_qos, sub_qos)
-        uint8_t deliver_qos = ctx->qos < sub->qos ? ctx->qos : sub->qos;
-        delivered += subscription_deliver_to_session(
-            sub->session, ctx->topic, ctx->topic_len, ctx->payload,
-            ctx->payload_len, deliver_qos, ctx->retain);
+        const QoS deliver_qos = ctx->qos < sub->qos ? ctx->qos : sub->qos;
+        delivered += subscription_deliver_to_session(sub->session, ctx->topic, ctx->payload,
+                                                     deliver_qos, ctx->retain);
     }
     return delivered;
 }
 
-static int deliver_subscribers_cb(struct subscription *subs, void *ctx) {
-    const deliver_ctx_t *dctx = static_cast<const deliver_ctx_t *>(ctx);
-    return deliver_subscribers(subs, dctx);
+int deliver_subscribers_cb(Subscription *subs, void *ctx) {
+    return deliver_subscribers(subs, static_cast<const DeliverContext *>(ctx));
 }
+} // namespace
 
-int subscription_deliver(const char *topic, size_t topic_len,
-                         const uint8_t *payload, size_t payload_len,
-                         uint8_t pub_qos, uint8_t retain) {
+int subscription_deliver(std::string_view topic, std::span<const std::uint8_t> payload, QoS qos,
+                         bool retain) {
     (void)retain; // 转发给已有订阅者时，RETAIN 一律为 0（MQTT 3.1.1）
-    if (!topic)
+    if (topic.empty())
         return 0;
 
-    deliver_ctx_t ctx = {
-        .topic = topic,
-        .topic_len = topic_len,
-        .payload = payload,
-        .payload_len = payload_len,
-        .qos = pub_qos,
-        .retain = 0,
-    };
-    return brokerState().trie.topic_trie_match(topic, topic_len, deliver_subscribers_cb, &ctx);
+    DeliverContext ctx{topic, payload, qos, false};
+    return brokerState().trie.topic_trie_match(topic.data(), topic.size(), deliver_subscribers_cb,
+                                               &ctx);
 }
+
+} // namespace edgemq

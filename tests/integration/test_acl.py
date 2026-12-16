@@ -174,3 +174,26 @@ topic read public/#
         assert c.subscribe("secret/x", qos=0) == (0x80,)
     finally:
         c.close()
+
+
+def test_acl_empty_trailing_level_does_not_cover_parent(tmp_path, broker_factory):
+    acl = _write_acl(
+        tmp_path,
+        """
+user alice
+topic read a/
+""",
+    )
+    port, _ = broker_factory(
+        "--username", "alice", "--password", "secret",
+        "--acl-file", str(acl),
+    )
+
+    c = _auth_client(port, "acl-empty-level")
+    try:
+        c.connect()
+        assert c.subscribe("a/", qos=0) == (0,)
+        assert c.subscribe("a", qos=0) == (0x80,)
+        assert c.subscribe("a//", qos=0) == (0x80,)
+    finally:
+        c.close()
