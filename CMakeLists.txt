@@ -7,7 +7,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 include(CTest)
 option(EDGEMQ_BENCHMARKS "Build MQTT microbenchmarks" OFF)
 
-option(BUILD_LEARNING "Build learning" ON)
+option(BUILD_LEARNING "Build learning" OFF)
 if(BUILD_LEARNING)
   include(cmake/AddSingleCppExecs.cmake)
   add_subdirectory(learning)
