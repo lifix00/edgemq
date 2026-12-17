@@ -26,5 +26,6 @@ mqtt-broker.state*
 /deploy/.env.*
 /ems.sqlite*
 
-# learning
+# some other
 learning/
+resume/
