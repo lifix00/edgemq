@@ -34,8 +34,8 @@ class Timer {
     }
 };
 
-// Registration and removal require the routing write lock. Consumers resolve
-// channel IDs under a routing read lock, never raw pointers across lock changes.
+// 注册和移除通道须持有路由写锁。处理事件时，在读锁下按通道 ID 查找连接。
+// 释放锁后，原连接可能已被回收，重新加锁后必须再次查找。
 class BrokerWorker {
     BrokerState &state_;
     Poller poller_;
@@ -45,8 +45,8 @@ class BrokerWorker {
     std::thread::id ownerThread_;
     std::mutex inboxMutex_;
     std::vector<uintptr_t> pendingChannels_, readyChannels_;
-    // Declared last so it is destroyed first (reverse declaration order);
-    // stop()/wake() still provide explicit shutdown before other members.
+    // 成员按声明的逆序析构。线程放在最后，确保它先于收件箱等资源析构。
+    // 正常停机时通过 stop() 请求退出，并用 wake() 唤醒等待中的线程。
     std::jthread thread_;
     void drainInbox();
     void wake();
@@ -67,4 +67,4 @@ class BrokerWorker {
     bool update(MqttConnection &, uint32_t flags);
     bool isOwner() const { return ownerThread_ == std::this_thread::get_id(); }
 };
-} // namespace edgemq
+} // edgemq 命名空间

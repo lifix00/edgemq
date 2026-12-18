@@ -14,7 +14,7 @@ inline constexpr std::size_t MaxFilterLen = 256;
 struct TopicNode;
 
 // 一条订阅 = (session, filter, qos)。
-// The list owns entries; session and trie links are non-owning indexes.
+// 链表拥有订阅对象。会话和主题树各自维护索引，索引只引用对象，不负责释放。
 struct Subscription {
     char topicFilter[MaxFilterLen]{};
     Session *session{};
@@ -27,15 +27,16 @@ struct Subscription {
     Subscription *previousInSession{};
 };
 
-struct BrokerState;
 class SubscriptionManager {
-    BrokerState &state;
+    const BrokerConfig &config_;
+    PersistenceChanges &changes_;
     TopicTrie trie_;
     std::list<Subscription> entries_;
     void erase(Subscription *);
 
   public:
-    explicit SubscriptionManager(BrokerState &owner) : state(owner) {}
+    SubscriptionManager(const BrokerConfig &config, PersistenceChanges &changes)
+        : config_(config), changes_(changes) {}
     int add(Session *, std::string_view, QoS);
     int remove(Session *, std::string_view);
     void removeAll(Session *);
@@ -56,4 +57,4 @@ bool topicMatches(std::string_view filter, std::string_view topic);
 // filter 合法性检查（订阅的时候调用）
 bool validTopicFilter(std::string_view filter);
 
-} // namespace edgemq
+} // edgemq 命名空间

@@ -39,7 +39,7 @@ static void requestStats(int sig) {
 }
 
 BrokerServer::~BrokerServer() {
-    // On exceptional exit, peers may still post to any worker until all have joined.
+    // 异常退出时，尚未结束的工作线程仍可能向其他线程投递消息，必须等它们全部退出再销毁对象。
     stopWorkers();
 }
 
@@ -48,14 +48,14 @@ void BrokerServer::stopWorkers() {
         worker->stop();
 }
 
-// 停止 accept，发布所有在线连接的 Will，尽量 flush 已缓冲数据，再统一关闭
+// 停止接收新连接，按需发布遗嘱，尽量发完缓冲数据，再统一关闭连接
 bool BrokerServer::shutdown() {
     printf("shutting down...\n");
 
     state.poller.remove(listener.fd());
     listener = edgemq::Socket(-1);
 
-    // All worker threads have joined. Drain their last posts before sending Wills.
+    // 所有工作线程均已退出。先收取最后一批跨线程消息，再发布遗嘱，保持投递顺序。
     for (auto *connection = state.connections.first(); connection;
          connection = state.connections.next(connection))
         if (connection->channel().owner && !connection->retired())
@@ -120,8 +120,8 @@ static void handleConnectionRead(MqttConnection *connection, BrokerServer::Routi
         return;
     }
 
-    // A takeover can free the connection as soon as we unlock. Only the
-    // worker and the routing mutex remain valid across the lock transition.
+    // 释放读锁后，另一个客户端可能接管会话并使旧连接被回收。
+    // 切换锁期间工作线程和路由锁仍有效，因此只保存通道标识，取得写锁后重新查找连接。
     const auto channel = connection->channel();
     read->unlock();
     {
@@ -182,7 +182,7 @@ void BrokerServer::dispatchClient(const Poller::Event &event, RoutingRead *read)
         return;
     }
 
-    // TLS shutdown may still need a readable socket to retry SSL_write.
+    // TLS 关闭期间，SSL_write 可能要求先等套接字可读再重试。
     if ((event.events & Poller::Write) ||
         (connection->closing() && (event.events & Poller::Read))) {
         if (connection->flush() < 0) {
@@ -203,10 +203,10 @@ void BrokerServer::dispatchClient(const Poller::Event &event, RoutingRead *read)
 
 int BrokerServer::run(int port, const char *state_path, BrokerConfig config) {
     state.config = config;
-    if (!state.acl.load(config.acl_file) ||
-        state.tls.configure(config.tls_cert, config.tls_key) < 0)
+    if (!state.security.acl.load(config.acl_file) ||
+        state.security.tls.configure(config.tls_cert, config.tls_key) < 0)
         return 1;
-    TrafficScope scope(state.mainTraffic);
+    TrafficScope scope(state.metrics.mainTraffic);
     int result = 0;
     shutdownRequested = false;
     statsRequested = false;
@@ -227,7 +227,7 @@ int BrokerServer::run(int port, const char *state_path, BrokerConfig config) {
     }
     state.persistence.open(state_path);
     printf("Broker listening on port %d (fd=%d, %s%s)\n", port, listen_fd,
-           state.tls.get() ? "TLS" : "plaintext", state.acl.enabled() ? ", ACL" : "");
+           state.security.tls.get() ? "TLS" : "plaintext", state.security.acl.enabled() ? ", ACL" : "");
 
     for (int i = 0; i < state.config.io_threads; ++i)
         workers.push_back(std::make_unique<BrokerWorker>(state));
@@ -238,8 +238,8 @@ int BrokerServer::run(int port, const char *state_path, BrokerConfig config) {
     Timer stats(start);
     Timer expiry(start);
     while (!shutdownRequested) {
-        // 有未落盘修改时缩短超时，让合并窗口尽快生效；否则 200ms
-        // 用于驱动 QoS1 超时重传。
+        // 有工作线程或快照待写时，主循环最多等待 50 毫秒就检查一次后台状态。
+        // 等待事件期间不持有路由锁，工作线程仍可处理客户端报文。
         int timeout_ms = !workers.empty() || state.persistence.dirty() ? 50 : 200;
         int n = state.poller.wait(events, MAX_EVENTS, timeout_ms);
         if (n < 0) {
@@ -250,8 +250,10 @@ int BrokerServer::run(int port, const char *state_path, BrokerConfig config) {
             break;
         }
 
+        // 监听事件用 this 作标记。单线程模式下，其他事件直接携带连接指针。
+        // 整批处理完再回收，避免后续事件引用已释放的连接。
         std::lock_guard guard(state.mutex);
-        if (state.failed) {
+        if (state.runtime.failed) {
             result = 1;
             break;
         }
@@ -262,13 +264,13 @@ int BrokerServer::run(int port, const char *state_path, BrokerConfig config) {
                 dispatchClient(events[i]);
         }
 
-        // 先检查 Keep Alive 超时，再统一回收 dead 连接（含 Will 发布）
+        // 先检查保活超时，再统一回收待关闭的连接并按需发布遗嘱
         const auto now = SteadyClock::now();
         if (keepalive.due(now, std::chrono::milliseconds(50)))
             state.connections.expireIdleClients(now);
         state.connections.reclaimRetired();
 
-        // 每秒扫描一次离线持久会话；用 wall clock 判断跨重启的过期时间
+        // 每秒扫描一次离线持久会话；使用系统时间判断重启前离线的会话是否过期
         if (expiry.due(now, std::chrono::seconds(1))) {
             state.sessions.expireOffline(wallNow());
         }
@@ -285,12 +287,13 @@ int BrokerServer::run(int port, const char *state_path, BrokerConfig config) {
             retryMessages(state, now);
         }
 
-        // 合并本轮的 retained/session 修改，把快照交给后台 writer。
+        // 合并保留消息和会话的变更，把快照交给后台写入线程。
         state.persistence.tick(now);
     }
 
+    // 等待工作线程退出时不能持有路由锁，否则尚在等待该锁的线程无法结束。
     stopWorkers();
-    state.draining = true;
+    state.runtime.draining = true;
     if (!shutdown())
         result = 1;
     workers.clear();
@@ -300,4 +303,4 @@ int BrokerServer::run(int port, const char *state_path, BrokerConfig config) {
     printf("broker stopped\n");
     return result;
 }
-} // namespace edgemq
+} // edgemq 命名空间

@@ -89,7 +89,7 @@ void publish(int fd, const Sample& sample) {
         appendString(body, "ems/station01/" + std::string(suffix));
         body.insert(body.end(), {0,id});
         body.insert(body.end(), payload.begin(), payload.end());
-        packet(fd, 0x33, body); // QoS 1, retained
+        packet(fd, 0x33, body); // QoS 1，设置保留标志
         if (readAll<4>(fd) != std::array<uint8_t,4>{0x40,2,0,id})
             throw std::runtime_error("missing PUBACK");
     };

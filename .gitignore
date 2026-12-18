@@ -27,5 +27,4 @@ mqtt-broker.state*
 /ems.sqlite*
 
 # some other
-learning/
 resume/

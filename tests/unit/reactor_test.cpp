@@ -49,7 +49,7 @@ TEST(RoutingTest, IndependentSessionAndTrieInstances) {
 namespace {
 struct TwoLoops : testing::Test {
     BrokerState state;
-    TrafficScope scope{state.mainTraffic};
+    TrafficScope scope{state.metrics.mainTraffic};
     BrokerWorker first{state}, second{state};
     Socket sub{-1}, pub{-1};
 
@@ -256,7 +256,7 @@ TEST(TcpConnectionTest, PlainStreamWorksWithoutBrokerState) {
 
 TEST(ConnectionManagerTest, DoubleRetirementPreservesOtherConnections) {
     BrokerState state;
-    TrafficScope scope(state.mainTraffic);
+    TrafficScope scope(state.metrics.mainTraffic);
 
     auto &connections = state.connections;
     auto *first = connections.create(Socket::createTcp());

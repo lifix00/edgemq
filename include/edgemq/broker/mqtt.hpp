@@ -47,7 +47,7 @@ inline constexpr std::uint8_t SubscribeFlags = 0x02;
 inline constexpr std::uint8_t UnsubscribeFlags = 0x02;
 inline constexpr std::uint8_t SubackFailure = 0x80;
 
-// ==== CONNECT ====
+// ==== 连接请求 CONNECT ====
 // 解码后的 CONNECT 视图：指向本次输入缓冲，仅本次处理有效。
 struct ConnectView {
     std::string_view client_id;
@@ -66,7 +66,7 @@ struct ConnectView {
     std::uint16_t keep_alive{};
 };
 
-// ==== PUBLISH ====
+// ==== 发布报文 PUBLISH ====
 // 非拥有型视图：供解码、转发和编码共用，不复制主题与负载。
 struct PublishView {
     std::string_view topic;
@@ -85,7 +85,7 @@ struct PublishView {
 [[nodiscard]] std::optional<PublishView> decodePublish(std::span<const std::uint8_t> body,
                                                        std::uint8_t flags);
 
-// 编码并发送一条 PUBLISH；调用方负责 packet id 分配与 inflight 登记。
+// 编码并发送一条 PUBLISH；调用方负责 分配报文标识符并登记未确认消息。
 // 返回 0 成功（已入发送缓冲），-1 失败
 int sendPublish(MqttConnection *connection, const PublishView &message);
 
@@ -99,4 +99,4 @@ void publishWill(MqttConnection *connection);
 enum class RoutingAccess { Shared, Exclusive };
 enum class DispatchResult { Complete, Close, NeedsWriteLock };
 DispatchResult processPackets(MqttConnection *, RoutingAccess);
-} // namespace edgemq
+} // edgemq 命名空间

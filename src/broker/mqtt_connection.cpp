@@ -8,7 +8,7 @@
 namespace edgemq {
 constexpr int MaxReadsPerCall = 4;
 bool MqttConnection::onOtherWorker() const {
-    return channel_.owner && !channel_.owner->isOwner() && !state_.draining;
+    return channel_.owner && !channel_.owner->isOwner() && !state_.runtime.draining;
 }
 bool MqttConnection::advanceHandshake() {
     if (!transport_.handshake())
@@ -135,7 +135,7 @@ bool MqttConnection::reserveOutput(size_t n) {
     if (retired() || n > limit || onOtherWorker())
         return false;
     if (channel_.owner) {
-        // Do not let a local delivery overtake already posted messages.
+        // 先取走其他线程已投递的消息，防止本线程的新消息插队。
         if (inbox_.pending() && !channel_.owner->collect(*this))
             return false;
         if (!reserveQueuedBytes(n) && (flush() < 0 || !reserveQueuedBytes(n)))
@@ -159,4 +159,4 @@ int MqttConnection::send(const void *data, size_t n) {
     return flush();
 }
 
-} // namespace edgemq
+} // edgemq 命名空间

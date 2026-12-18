@@ -13,7 +13,7 @@ std::string_view trim(std::string_view value) {
         return {};
     return value.substr(start, value.find_last_not_of(whitespace) - start + 1);
 }
-} // namespace
+} // 匿名命名空间
 bool AccessControl::load(const char *path) {
     if (!path || !*path) {
         users_.clear();
@@ -153,4 +153,4 @@ bool AccessControl::canSubscribe(std::string_view user, std::string_view filter)
                return rule.permission != Permission::Write && covers(rule.filter, filter);
            });
 }
-} // namespace edgemq
+} // edgemq 命名空间

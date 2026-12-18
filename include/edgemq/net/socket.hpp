@@ -6,7 +6,7 @@
 
 namespace edgemq {
 
-// Owns an IPv4 TCP socket. -1 means empty. Movement follows UniqueFd (Rule of Zero).
+// 独占一个 IPv4 TCP 套接字，-1 表示空。成员 UniqueFd 负责移动时转移所有权。
 class Socket {
   public:
     explicit Socket(int fd = -1) noexcept : fd_(fd) {}
@@ -24,4 +24,4 @@ class Socket {
     UniqueFd fd_;
 };
 
-} // namespace edgemq
+} // edgemq 命名空间

@@ -27,7 +27,7 @@ void tls_log_errors(const char *what) {
     if (!had_error)
         fprintf(stderr, "%s\n", what);
 }
-} // namespace
+} // 匿名命名空间
 
 void SslDeleter::operator()(ssl_st *ssl) const noexcept {
     SSL_free(ssl);
@@ -128,7 +128,7 @@ ssize_t TlsStream::read(char *destination, size_t capacity) {
     return -1;
 }
 ssize_t TlsStream::write(const char *data, size_t length) {
-    // A retry must cover exactly the original bytes even if more frames arrived.
+    // 重试 SSL_write 必须传入与上次相同的字节，即使等待期间又追加了新报文。
     if (retryLength_ > length) {
         errno = EINVAL;
         return -1;
@@ -159,4 +159,4 @@ ssize_t TcpConnection::read(char *destination, size_t capacity) {
 ssize_t TcpConnection::write(const char *data, size_t length) {
     return encrypted() ? tls_.write(data, length) : ::write(fd(), data, length);
 }
-} // namespace edgemq
+} // edgemq 命名空间

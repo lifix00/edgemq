@@ -42,7 +42,7 @@ class TlsStream {
     ssize_t write(const char *data, size_t length);
 };
 
-// Owner-thread byte stream. A negative result uses errno, including EAGAIN for TLS.
+// 仅所属线程操作字节流。返回负值时检查 errno，TLS 需要重试时也使用 EAGAIN。
 class TcpConnection {
     Socket socket_;
     TlsStream tls_;
@@ -61,4 +61,4 @@ class TcpConnection {
     ssize_t read(char *destination, size_t capacity);
     ssize_t write(const char *data, size_t length);
 };
-} // namespace edgemq
+} // edgemq 命名空间

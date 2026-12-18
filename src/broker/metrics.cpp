@@ -9,8 +9,8 @@
 namespace edgemq {
 
 void dumpMetrics(const BrokerState &state) {
-    auto totals = state.mainTraffic;
-    for (const auto &worker : state.workerTraffic) {
+    auto totals = state.metrics.mainTraffic;
+    for (const auto &worker : state.metrics.workerTraffic) {
         totals.received += worker.received;
         totals.sent += worker.sent;
         totals.dropped += worker.dropped;
@@ -36,10 +36,10 @@ void dumpMetrics(const BrokerState &state) {
            "sessions_persistent=%d subscriptions=%d retained=%d inflight=%zu "
            "queued=%zu messages_received=%llu messages_sent=%llu "
            "messages_dropped=%llu bytes_in=%llu bytes_out=%llu\n",
-           conn_active, state.accepted, state.closed, state.sessions.persistentCount(),
+           conn_active, state.metrics.accepted, state.metrics.closed, state.sessions.persistentCount(),
            state.subscriptions.count(), state.retained.count(), inflight, queued, totals.received,
            totals.sent, totals.dropped, totals.bytesIn, totals.bytesOut);
     fflush(stdout);
 }
 
-} // namespace edgemq
+} // edgemq 命名空间

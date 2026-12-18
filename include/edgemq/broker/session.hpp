@@ -228,9 +228,13 @@ struct StringHash {
     }
 };
 
-struct BrokerState;
+struct BrokerConfig;
+class PersistenceChanges;
+class SubscriptionManager;
 class SessionManager {
-    BrokerState &state;
+    const BrokerConfig &config_;
+    PersistenceChanges &changes_;
+    SubscriptionManager &subscriptions_;
     std::unordered_map<std::string, std::unique_ptr<Session>, StringHash, std::equal_to<>> entries;
     std::atomic<std::uint64_t> sequence{};
     std::uint32_t nextClientId_{};
@@ -239,7 +243,10 @@ class SessionManager {
     int evictOldest();
 
   public:
-    explicit SessionManager(BrokerState &owner) : state(owner) {}
+    SessionManager(const BrokerConfig &config, PersistenceChanges &changes,
+                   SubscriptionManager &subscriptions)
+        : config_(config), changes_(changes), subscriptions_(subscriptions) {}
+    bool uses(const SubscriptionManager &index) const { return &subscriptions_ == &index; }
     auto begin() const { return entries.begin(); }
     auto end() const { return entries.end(); }
     std::uint32_t nextClientId() { return ++nextClientId_; }
@@ -257,4 +264,4 @@ class SessionManager {
     int persistentCount() const;
     void expireOffline(WallTimePoint now);
 };
-} // namespace edgemq
+} // edgemq 命名空间

@@ -59,7 +59,7 @@ struct Stream {
 
 double run(int workers, bool split, bool trace) {
     BrokerState state;
-    TrafficScope active(state.mainTraffic);
+    TrafficScope active(state.metrics.mainTraffic);
     state.config.trace_packets = trace;
     std::vector<std::unique_ptr<BrokerWorker>> loops;
     for (int i = 0; i < workers; ++i)
@@ -90,7 +90,7 @@ double run(int workers, bool split, bool trace) {
     std::thread single;
     if (!workers)
         single = std::thread([&] {
-            TrafficScope scope(state.mainTraffic);
+            TrafficScope scope(state.metrics.mainTraffic);
             while (!done) {
                 Poller::Event events[64];
                 int n = state.poller.wait(events, 64, 20);
@@ -150,7 +150,7 @@ double run(int workers, bool split, bool trace) {
     for (auto *c = state.connections.first(); c; c = state.connections.next(c))
         state.connections.retire(c);
     state.connections.reclaimRetired();
-    check(!state.failed && !state.connections.first());
+    check(!state.runtime.failed && !state.connections.first());
     return pairs * window * batches / elapsed;
 }
 int main(int argc, char **argv) {

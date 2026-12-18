@@ -10,7 +10,7 @@ int checked(int result, const char *operation) {
         throw std::system_error(errno, std::generic_category(), operation);
     return result;
 }
-} // namespace
+} // 匿名命名空间
 
 Socket Socket::createTcp() {
     Socket s(checked(::socket(AF_INET, SOCK_STREAM, 0), "socket"));
@@ -50,4 +50,4 @@ void Socket::setReuseAddr(bool enabled) const {
     int value = enabled;
     checked(setsockopt(fd_.get(), SOL_SOCKET, SO_REUSEADDR, &value, sizeof(value)), "SO_REUSEADDR");
 }
-} // namespace edgemq
+} // edgemq 命名空间

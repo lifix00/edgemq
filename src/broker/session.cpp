@@ -36,7 +36,7 @@ bool storeMessage(StoredMessage &out, std::string_view topic,
     return false;
 }
 
-} // namespace
+} // 匿名命名空间
 
 Session *SessionManager::find(std::string_view client_id) const {
     auto it = entries.find(client_id);
@@ -50,9 +50,9 @@ void SessionManager::touch(Session *s) {
     if (!s)
         return;
     s->activitySequence_ = ++sequence;
-    // clean session 不进入快照。持久会话离线时也要保存过期时间的起点。
+    // 临时会话不进入快照。持久会话离线时也要保存过期时间的起点。
     if (!s->cleanSession_)
-        state.persistence.markDirty();
+        changes_.markDirty();
 }
 
 int SessionManager::persistentCount() const {
@@ -79,7 +79,7 @@ int SessionManager::evictOldest() {
         return -1;
 
     printf("evict offline session '%s' (max_sessions=%d)\n", victim->clientId_,
-           state.config.max_sessions);
+           config_.max_sessions);
     remove(victim);
     return 0;
 }
@@ -89,11 +89,11 @@ Session *SessionManager::create(std::string_view client_id, bool clean_session,
     if (client_id.size() >= MaxClientIdLen || entries.contains(client_id))
         return nullptr;
 
-    if (!clean_session && !state.persistence.loading() && state.config.max_sessions > 0) {
-        while (persistentCount() >= state.config.max_sessions) {
+    if (!clean_session && !changes_.loading() && config_.max_sessions > 0) {
+        while (persistentCount() >= config_.max_sessions) {
             if (evictOldest() < 0) {
                 fprintf(stderr, "session limit reached (%d), reject '%.*s'\n",
-                        state.config.max_sessions, static_cast<int>(client_id.size()),
+                        config_.max_sessions, static_cast<int>(client_id.size()),
                         client_id.data());
                 return nullptr;
             }
@@ -127,22 +127,22 @@ Session *SessionManager::create(std::string_view client_id, bool clean_session,
 SessionManager::ConnectResult SessionManager::connect(MqttConnection &connection,
                                                       const char *clientId, bool clean,
                                                       std::uint16_t keepAlive) {
-    if (&connection.broker() != &state || connection.protocol().connected())
+    if (&connection.broker().sessions != this || connection.protocol().connected())
         return {};
     Session *s = find(clientId);
     bool session_present = false;
 
     if (s) {
-        // 同一个 client id 的旧连接必须断开（会话状态保留给新连接）
+        // 同一客户端标识只能有一个在线连接。先解除旧连接的绑定，避免旧连接回收时误将新会话标记为离线。
         if (s->connection()) {
             MqttConnection *old = s->connection();
             s->releaseForClose();
             printf("fd=%d takeover client_id='%s' from fd=%d\n", connection.fd(), clientId,
                    old->fd());
-            state.connections.retire(old);
+            connection.broker().connections.retire(old);
         }
 
-        // clean session 的状态不可恢复：新连接带 clean=1，或旧会话本身是 clean
+        // 只要新旧任一方要求清理会话，就丢弃旧状态。只有双方都使用持久会话才能续接。
         if (s->cleanSession_ || clean) {
             remove(s);
             s = nullptr;
@@ -194,10 +194,10 @@ void SessionManager::remove(Session *s) {
         return;
 
     s->detach();
-    state.subscriptions.removeAll(s);
+    subscriptions_.removeAll(s);
 
     if (!s->cleanSession_)
-        state.persistence.markDirty();
+        changes_.markDirty();
 
     auto it = entries.find(std::string_view(s->clientId_));
     if (it != entries.end())
@@ -210,7 +210,7 @@ void SessionManager::clear() {
 }
 
 void SessionManager::expireOffline(edgemq::WallTimePoint now_ms) {
-    if (state.config.session_expiry <= std::chrono::milliseconds::zero())
+    if (config_.session_expiry <= std::chrono::milliseconds::zero())
         return;
 
     for (auto it = entries.begin(); it != entries.end();) {
@@ -218,7 +218,7 @@ void SessionManager::expireOffline(edgemq::WallTimePoint now_ms) {
         Session *s = it->second.get();
         if (!s->cleanSession_ && !s->connection() && s->offlineSince_ != edgemq::WallTimePoint{} &&
             now_ms >= s->offlineSince_ &&
-            now_ms - s->offlineSince_ >= state.config.session_expiry) {
+            now_ms - s->offlineSince_ >= config_.session_expiry) {
             const auto offline_ms =
                 std::chrono::duration_cast<std::chrono::milliseconds>(now_ms - s->offlineSince_)
                     .count();
@@ -230,13 +230,13 @@ void SessionManager::expireOffline(edgemq::WallTimePoint now_ms) {
     }
 }
 
-// ==== packet id / inflight ====
+// ==== 报文标识符与等待确认的消息 ====
 
 std::uint16_t Session::allocatePacketId() {
     if (inflight_.size() >= MaxInflight)
         return 0;
 
-    // packet id 1..65535 循环，跳过仍被 inflight_ 占用的编号
+    // 报文标识符在 1 到 65535 之间循环，跳过仍被 inflight_ 占用的编号
     for (std::uint32_t i = 0; i < 65535; i++) {
         if (nextPacketId_ == 0)
             nextPacketId_ = 1;
@@ -346,4 +346,4 @@ QueuedMessage *Session::frontQueued() {
     return offlineQueue_.empty() ? nullptr : &offlineQueue_.front();
 }
 
-} // namespace edgemq
+} // edgemq 命名空间

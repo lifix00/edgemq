@@ -4,7 +4,6 @@
 #include "edgemq/broker/mqtt.hpp"
 #include "edgemq/broker/mqtt_connection.hpp"
 #include "edgemq/broker/persistence.hpp"
-#include "edgemq/broker/state.hpp"
 #include "edgemq/broker/topic_trie.hpp"
 
 #include <cstdio>
@@ -16,7 +15,7 @@
 namespace edgemq {
 
 int SubscriptionManager::add(Session *sess, std::string_view filter, QoS qos) {
-    if (!sess || &sess->owner_ != &state.sessions)
+    if (!sess || !sess->owner_.uses(*this))
         return -1;
 
     const size_t len = filter.size();
@@ -34,10 +33,10 @@ int SubscriptionManager::add(Session *sess, std::string_view filter, QoS qos) {
         }
     }
 
-    if (!state.persistence.loading() && state.config.max_subscriptions > 0 &&
-        sess->subscriptionCount_ >= static_cast<size_t>(state.config.max_subscriptions)) {
+    if (!changes_.loading() && config_.max_subscriptions > 0 &&
+        sess->subscriptionCount_ >= static_cast<size_t>(config_.max_subscriptions)) {
         fprintf(stderr, "session '%s' subscription limit reached (%d)\n", sess->clientId(),
-                state.config.max_subscriptions);
+                config_.max_subscriptions);
         return -1;
     }
 
@@ -108,7 +107,7 @@ void SubscriptionManager::erase(Subscription *victim) {
 }
 
 void SubscriptionManager::removeAll(Session *sess) {
-    if (!sess || &sess->owner_ != &state.sessions)
+    if (!sess || !sess->owner_.uses(*this))
         return;
 
     while (sess->firstSubscription_) {
@@ -117,11 +116,11 @@ void SubscriptionManager::removeAll(Session *sess) {
     }
     sess->subscriptionCount_ = 0;
     if (!sess->clean())
-        state.persistence.markDirty();
+        changes_.markDirty();
 }
 
 int SubscriptionManager::remove(Session *sess, std::string_view filter) {
-    if (!sess || &sess->owner_ != &state.sessions || filter.empty())
+    if (!sess || !sess->owner_.uses(*this) || filter.empty())
         return 0;
 
     TopicNode *node = trie_.find(filter);
@@ -221,7 +220,7 @@ bool topicMatches(std::string_view filter, std::string_view topic) {
 
 int deliverToSession(Session *sess, std::string_view topic, std::span<const std::uint8_t> payload,
                      QoS qos, bool retain) {
-    // QoS 0 only reads routing state. Other deliveries mutate inflight/offline state.
+    // QoS 0 只读取路由信息。其他等级的投递还可能修改未确认消息或离线队列。
     std::unique_lock<std::mutex> delivery;
     if (qos != QoS::AtMostOnce)
         delivery = sess->lockDelivery();
@@ -295,7 +294,7 @@ int deliver_subscribers(Subscription *subs, const DeliverContext *ctx) {
 int deliver_subscribers_cb(Subscription *subs, void *ctx) {
     return deliver_subscribers(subs, static_cast<const DeliverContext *>(ctx));
 }
-} // namespace
+} // 匿名命名空间
 
 int SubscriptionManager::deliver(std::string_view topic, std::span<const std::uint8_t> payload,
                                  QoS qos) {
@@ -306,4 +305,4 @@ int SubscriptionManager::deliver(std::string_view topic, std::span<const std::ui
     return trie_.match(topic.data(), topic.size(), deliver_subscribers_cb, &ctx);
 }
 
-} // namespace edgemq
+} // edgemq 命名空间

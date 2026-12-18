@@ -28,7 +28,7 @@ struct Encoded {
     std::size_t size{};
 };
 
-// Ready means only the header is complete. The caller must still check total_len.
+// Ready 仅表示固定报头完整。调用方还要根据 total_len 判断整包是否收齐。
 [[nodiscard]] Decoded decode(std::span<const std::uint8_t> input) noexcept;
 [[nodiscard]] std::optional<Encoded> encode(std::uint8_t first,
                                             std::size_t remaining) noexcept;

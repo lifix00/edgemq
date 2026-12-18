@@ -6,8 +6,8 @@
 namespace edgemq {
 struct BrokerState;
 class MqttConnection;
-// The routing write lock protects active membership and reclamation.
-// Readers may retire a connection once, but never release its storage.
+// 增删活动连接和回收内存都需要路由写锁。
+// 持读锁时只能标记连接待回收，重复标记无效，不能直接释放内存。
 class ConnectionManager {
     BrokerState &state;
     std::unique_ptr<MqttConnection> activeHead_;
@@ -25,4 +25,4 @@ class ConnectionManager {
     MqttConnection *first() const { return activeHead_.get(); }
     MqttConnection *next(MqttConnection *) const;
 };
-} // namespace edgemq
+} // edgemq 命名空间

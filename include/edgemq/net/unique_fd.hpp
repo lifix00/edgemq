@@ -5,8 +5,8 @@
 
 namespace edgemq {
 
-// Owns one POSIX file descriptor exclusively. -1 means empty.
-// Kept deliberately small instead of wrapping unique_ptr with a custom handle type.
+// 独占一个 POSIX 文件描述符，-1 表示未持有描述符。
+// 直接保存整数描述符，避免为 unique_ptr 额外定义句柄类型。
 class UniqueFd {
   public:
     constexpr UniqueFd() noexcept = default;
@@ -42,4 +42,4 @@ class UniqueFd {
     int fd_{-1};
 };
 
-} // namespace edgemq
+} // edgemq 命名空间

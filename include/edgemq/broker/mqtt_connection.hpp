@@ -37,7 +37,7 @@ class MqttContext {
         boundSession_ = nullptr;
         accepted_ = false;
     }
-    // A takeover transfers the session but the old connection still owes its Will.
+    // 接管时只解除旧连接与会话的绑定，保留已接受标志，以便关闭旧连接时仍能发布遗嘱。
     Session *releaseSessionForClose() { return std::exchange(boundSession_, nullptr); }
 
   public:
@@ -53,11 +53,12 @@ class MqttContext {
     }
 };
 
-// Producers hold the worker inbox mutex. The owner may check pending without it.
+// 投递方持有工作线程的收件箱锁。所属线程可直接调用 pending() 判断是否有数据。
 class ConnectionInbox {
     Buffer queuedFrames_;
+    // 提前取走数据后，通道 ID 可能还在待处理队列里。此时有排队记录，但没有待取数据。
     std::atomic<bool> hasFrames_{};
-    bool scheduled_{};
+    bool scheduled_{}; // 只有消费对应的队列记录时才清除，防止同一通道重复入队。
 
   public:
     bool pending() const { return hasFrames_.load(std::memory_order_acquire); }
@@ -77,9 +78,10 @@ class MqttConnection {
     WorkerChannel channel_;
     Buffer input_, output_;
     ConnectionInbox inbox_;
-    // Includes staged frames, inbox and owner output.
+    // 发送额度覆盖三个位置的字节，分别是批次暂存区、跨线程收件箱和连接输出缓冲区。
     std::atomic<size_t> queuedBytes_{};
     std::uint32_t registeredEvents_{};
+    // closing_ 允许发完剩余响应，retired_ 表示停止分发事件、等待统一回收。
     std::atomic<bool> retired_{};
     bool closing_{};
     struct RegistryLinks {
@@ -127,4 +129,4 @@ class MqttConnection {
     char *outputTail() { return output_.tail(); }
     void commitOutput(size_t bytes) { output_.commit(bytes); }
 };
-} // namespace edgemq
+} // edgemq 命名空间

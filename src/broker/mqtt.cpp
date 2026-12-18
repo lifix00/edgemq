@@ -27,16 +27,16 @@ constexpr std::uint8_t publishFlags(QoS qos, bool dup, bool retain) {
                                      (retain ? 1u : 0u));
 }
 
-} // namespace
+} // 匿名命名空间
 
 namespace {
-// 同一批输入中每个目标只入链一次。跨线程目标仍由其 owner 处理可写事件。
+// 同一批输入中每个目标只入链一次。跨线程目标仍由所属线程处理可写事件。
 class PublishBatch {
     inline static thread_local PublishBatch *active_{};
     PublishBatch *previous_ = active_;
     MqttConnection *flushHead_{};
-    // Consecutive QoS 0 frames for a foreign channel use one mailbox append.
-    // Reserve the budget per frame, including bytes still staged on this stack.
+    // 连续发往同一跨线程目标的 QoS 0 报文可以合并写入一次收件箱。
+    // 每帧都要预扣发送额度，栈上暂存、尚未投进收件箱的字节也算在内。
     MqttConnection *remoteTarget_{};
     size_t stagedBytes_{};
     std::uint8_t stagingBuffer_[4096];
@@ -47,7 +47,7 @@ class PublishBatch {
         if (!remoteTarget_->channel().owner->postReserved(*remoteTarget_,
                                                           {stagingBuffer_, stagedBytes_}))
             remoteTarget_->broker().connections.retire(
-                remoteTarget_); // allocation failed after accepting the batch
+                remoteTarget_); // 批次已接收，但写入收件箱时分配内存失败
         remoteTarget_ = nullptr;
         stagedBytes_ = 0;
     }
@@ -55,6 +55,7 @@ class PublishBatch {
   public:
     PublishBatch() { active_ = this; }
     PublishBatch(const PublishBatch &) = delete;
+    // 即使解析中途遇到错误或需要切换锁，离开作用域时也要提交已经接受的报文。
     ~PublishBatch() {
         active_ = previous_;
         postRemote();
@@ -70,14 +71,14 @@ class PublishBatch {
         auto *batch = active_;
         if (!batch)
             return nullptr;
-        // QoS 1/2 must enter the mailbox while the session lock is held.
+        // QoS 1/2 必须在释放会话锁之前进入收件箱，不能推迟到批次结束。
         if (batch->remoteTarget_ != connection || qos ||
             n > sizeof(batch->stagingBuffer_) - batch->stagedBytes_)
             batch->postRemote();
         if (qos || n > sizeof(batch->stagingBuffer_))
             return nullptr;
         if (!connection->reserveQueuedBytes(n)) {
-            // Post older bytes before retrying the normal, immediate path.
+            // 先投递较早暂存的数据，再走立即发送流程，避免后来的报文抢先发出。
             batch->postRemote();
             return nullptr;
         }
@@ -98,8 +99,8 @@ class PublishBatch {
 // ======== 编码/控制报文辅助 ========
 int sendConnack(MqttConnection *connection, bool session_present, ConnackCode return_code) {
     std::uint8_t pkt[4];
-    pkt[0] = 0x20; // type=CONNACK, flags=0
-    pkt[1] = 0x02; // remaining_length = 2
+    pkt[0] = 0x20; // 报文类型为 CONNACK，标志位为 0
+    pkt[1] = 0x02; // 剩余长度为 2 字节
     pkt[2] = session_present ? 1 : 0;
     pkt[3] = static_cast<std::uint8_t>(return_code);
     return connection->send(pkt, sizeof(pkt));
@@ -191,8 +192,8 @@ int sendPubcomp(MqttConnection *connection, std::uint16_t packet_id) {
     return sendPidAck(connection, 0x70, packet_id);
 }
 
-// 统一入口：先处理 retained 存储，再向现有订阅者实时转发。
-// 实时转发的 RETAIN 必须为 0；retained 消息只在新订阅时以 RETAIN=1 投递。
+// 统一入口：先处理 保留消息存储，再向现有订阅者实时转发。
+// 实时转发的 RETAIN 必须为 0；保留消息只在新订阅时以 RETAIN=1 投递。
 void brokerPublish(BrokerState &state, std::string_view topic,
                    std::span<const std::uint8_t> payload, QoS qos, bool retain) {
     if (retain) {
@@ -216,7 +217,7 @@ void flushOfflineQueue(Session *s, MqttConnection *connection) {
     }
 }
 
-// 持久会话重连：先原 packet id + DUP=1 重发未确认消息，再补发离线队列
+// 持久会话重连：先按原报文标识符恢复未完成的握手，再补发离线队列中的新消息
 void resumeSession(Session *s, MqttConnection *connection) {
     const auto now = edgemq::SteadyClock::now();
     for (auto &e : s->pendingDeliveries()) {
@@ -323,7 +324,7 @@ int handleConnect(MqttConnection *connection, std::span<const std::uint8_t> body
              sizeof(connection->protocol().authenticatedUser), "%s", identity);
 
     // Will 本质上是发布，CONNECT 阶段先做写权限检查。
-    if (connectRequest.has_will && !state.acl.canPublish(connection->protocol().authenticatedUser,
+    if (connectRequest.has_will && !state.security.acl.canPublish(connection->protocol().authenticatedUser,
                                                          connectRequest.will_topic)) {
         fprintf(stderr, "fd=%d Will topic denied\n", connection->fd());
         sendConnack(connection, false, ConnackCode::NotAuthorized);
@@ -331,7 +332,7 @@ int handleConnect(MqttConnection *connection, std::span<const std::uint8_t> body
         return -1;
     }
 
-    // Client ID 校验
+    // 校验客户端标识
     if (connectRequest.client_id.empty() && !connectRequest.clean_session) {
         fprintf(stderr, "fd=%d empty client id with clean_session=0\n", connection->fd());
         sendConnack(connection, false, ConnackCode::IdentifierRejected);
@@ -353,7 +354,7 @@ int handleConnect(MqttConnection *connection, std::span<const std::uint8_t> body
 
     char client_id[MaxClientIdLen];
     if (connectRequest.client_id.empty()) {
-        // 空 client id + clean_session=1：由 broker 生成唯一 id，避免会话冲突
+        // 客户端标识为空且使用临时会话时，由服务端生成唯一标识，避免会话冲突
         snprintf(client_id, sizeof(client_id), "$auto-%u", state.sessions.nextClientId());
     } else {
         memcpy(client_id, connectRequest.client_id.data(), connectRequest.client_id.size());
@@ -382,7 +383,7 @@ int handleConnect(MqttConnection *connection, std::span<const std::uint8_t> body
     return 0;
 }
 
-// ======= handle PUBLISH ========
+// ======= 处理 PUBLISH ========
 int handlePublish(MqttConnection *connection, std::span<const std::uint8_t> body,
                   std::uint8_t flags) {
     const auto decoded = decodePublish(body, flags);
@@ -392,8 +393,8 @@ int handlePublish(MqttConnection *connection, std::span<const std::uint8_t> body
     }
     const PublishView &p = *decoded;
 
-    if (connection->broker().acl.enabled() &&
-        !connection->broker().acl.canPublish(connection->protocol().authenticatedUser, p.topic)) {
+    if (connection->broker().security.acl.enabled() &&
+        !connection->broker().security.acl.canPublish(connection->protocol().authenticatedUser, p.topic)) {
         fprintf(stderr, "fd=%d PUBLISH denied topic='%.*s'\n", connection->fd(),
                 static_cast<int>(p.topic.size()), p.topic.data());
         return -1;
@@ -431,8 +432,8 @@ int handlePublish(MqttConnection *connection, std::span<const std::uint8_t> body
         return 0;
     }
 
-    // QoS0 或 QoS1：先完成 retained 存储 / 离线入队 / 转发，
-    // 再将 PUBACK 入队。快照由 persistence_tick 异步合并写出。
+    // QoS0 或 QoS1：先完成 保留消息存储 / 离线入队 / 转发，
+    // 再将 PUBACK 入队。快照由 PersistenceService::tick 合并后交给后台线程写出。
     brokerPublish(connection->broker(), p.topic, p.payload, p.qos, p.retain);
 
     if (p.qos == QoS::AtLeastOnce) {
@@ -447,7 +448,7 @@ int handlePublish(MqttConnection *connection, std::span<const std::uint8_t> body
     return 0;
 }
 
-// ======== handle PUBACK ========
+// ======== 处理 PUBACK ========
 int handlePuback(MqttConnection *connection, std::span<const std::uint8_t> body) {
     std::uint16_t packet_id = 0;
     if (body.size() != 2) {
@@ -482,7 +483,7 @@ int handlePuback(MqttConnection *connection, std::span<const std::uint8_t> body)
     return 0;
 }
 
-// ======== handle PUBREC ========
+// ======== 处理 PUBREC ========
 // 订阅者收到 QoS2 PUBLISH 后的第一阶段确认：broker 回 PUBREL
 int handlePubrec(MqttConnection *connection, std::span<const std::uint8_t> body) {
     if (body.size() != 2) {
@@ -509,7 +510,7 @@ int handlePubrec(MqttConnection *connection, std::span<const std::uint8_t> body)
         e->state = InflightState::WaitPubComp;
         e->last_sent = edgemq::SteadyClock::now();
         if (!session->clean())
-            connection->broker().persistence.markDirty();
+            connection->broker().persistence.changes().markDirty();
     }
     if (sendPubrel(connection, packet_id) < 0)
         return -1;
@@ -519,7 +520,7 @@ int handlePubrec(MqttConnection *connection, std::span<const std::uint8_t> body)
     return 0;
 }
 
-// ======== handle PUBREL ========
+// ======== 处理 PUBREL ========
 // 发布者完成 QoS2 第二阶段：此时才真正投递消息，并回 PUBCOMP
 int handlePubrel(MqttConnection *connection, std::span<const std::uint8_t> body) {
     if (body.size() != 2) {
@@ -549,7 +550,7 @@ int handlePubrel(MqttConnection *connection, std::span<const std::uint8_t> body)
     return sendPubcomp(connection, packet_id) < 0 ? -1 : 0;
 }
 
-// ======== handle PUBCOMP ========
+// ======== 处理 PUBCOMP ========
 // 订阅者完成 QoS2 第三阶段：清理出站 inflight
 int handlePubcomp(MqttConnection *connection, std::span<const std::uint8_t> body) {
     if (body.size() != 2) {
@@ -579,7 +580,7 @@ int handlePubcomp(MqttConnection *connection, std::span<const std::uint8_t> body
     return 0;
 }
 
-// ============ handle PINGREQ / DISCONNECT ============
+// ============ 处理 PINGREQ / DISCONNECT ============
 
 // 返回: 0 继续, -1 关闭
 int handlePingreq(MqttConnection *connection, std::span<const std::uint8_t> body) {
@@ -587,7 +588,7 @@ int handlePingreq(MqttConnection *connection, std::span<const std::uint8_t> body
         fprintf(stderr, "fd=%d invalid PINGREQ (len=%zu)\n", connection->fd(), body.size());
         return -1;
     }
-    // PINGRESP: type=13(0xD0), remaining=0
+    // PINGRESP 的类型为 13，首字节为 0xD0，剩余长度为 0
     const std::uint8_t pkt[2] = {0xD0, 0x00};
     return connection->send(pkt, sizeof(pkt)) < 0 ? -1 : 0;
 }
@@ -629,7 +630,7 @@ int sendUnsuback(MqttConnection *connection, std::uint16_t packet_id) {
     return connection->send(pkt, 4);
 }
 
-// ======== handle SUBSCRIBE =======
+// ======== 处理 SUBSCRIBE =======
 int handleSubscribe(MqttConnection *connection, std::span<const std::uint8_t> body,
                     std::uint8_t flags) {
     auto &state = connection->broker();
@@ -672,7 +673,7 @@ int handleSubscribe(MqttConnection *connection, std::span<const std::uint8_t> bo
         const std::uint8_t requested_qos = body[0];
         body = body.subspan(1);
         // MQTT 3.1.1: 请求 QoS 字节 bit 7-2 必须为 0，且值只能是 0/1/2；
-        // 保留值属于 malformed packet，应关闭连接。
+        // 使用保留值表示报文格式非法，应关闭连接。
         if (!validQoS(requested_qos)) {
             fprintf(stderr, "fd=%d invalid SUBSCRIBE requested QoS 0x%02X\n", connection->fd(),
                     requested_qos);
@@ -684,7 +685,7 @@ int handleSubscribe(MqttConnection *connection, std::span<const std::uint8_t> bo
             codes[n++] = SubackFailure;
             continue;
         }
-        if (!state.acl.canSubscribe(connection->protocol().authenticatedUser, filter)) {
+        if (!state.security.acl.canSubscribe(connection->protocol().authenticatedUser, filter)) {
             fprintf(stderr, "fd=%d SUBSCRIBE denied '%.*s'\n", connection->fd(),
                     static_cast<int>(filter.size()), filter.data());
             codes[n++] = SubackFailure;
@@ -702,7 +703,7 @@ int handleSubscribe(MqttConnection *connection, std::span<const std::uint8_t> bo
         granted[granted_count++] = {filter, qos};
     }
 
-    // MQTT 3.1.1：必须先发 SUBACK，再发由新订阅触发的 retained 消息
+    // MQTT 3.1.1：必须先发 SUBACK，再发由新订阅触发的 保留消息
     if (sendSuback(connection, packet_id, codes.data(), n) < 0)
         return -1;
 
@@ -717,7 +718,7 @@ int handleSubscribe(MqttConnection *connection, std::span<const std::uint8_t> bo
     return 0;
 }
 
-// ======== handle UNSUBSCRIBE ========
+// ======== 处理 UNSUBSCRIBE ========
 int handleUnsubscribe(MqttConnection *connection, std::span<const std::uint8_t> body,
                       std::uint8_t flags) {
     auto &state = connection->broker();
@@ -842,7 +843,7 @@ int dispatchPacket(MqttConnection *connection, const codec::FixedHeader *header,
     }
 }
 
-// 判断一条 inflight 是否应该放弃。
+// 判断未确认消息是否已达到超时或重试上限。达到上限时关闭连接，持久会话仍保留重传状态。
 // first_sent 在首次发送/重连时设置，不会随重传刷新。
 int inflightShouldDrop(const BrokerConfig &config, const InflightEntry *e, edgemq::TimePoint now,
                        const char **reason) {
@@ -859,7 +860,7 @@ int inflightShouldDrop(const BrokerConfig &config, const InflightEntry *e, edgem
     return 0;
 }
 
-} // namespace
+} // 匿名命名空间
 
 void publishWill(MqttConnection *connection) {
     if (!connection || connection->protocol().will.topic.empty() ||
@@ -895,7 +896,7 @@ void retryMessages(BrokerState &state, edgemq::TimePoint now) {
             const char *reason = nullptr;
             if (inflightShouldDrop(state.config, &e, now, &reason)) {
                 // 不删除 inflight：QoS1/QoS2 的事务状态要留给重连恢复。
-                // 关闭当前连接；clean session 会随连接销毁，持久会话会保留。
+                // 关闭当前连接；临时会话会随连接销毁，持久会话会保留。
                 printf("fd=%d inflight mid=%u qos=%u %s, closing connection "
                        "and keeping state (retries=%u)\n",
                        connection->fd(), e.packet_id, wireValue(e.qos), reason, e.retry_count);
@@ -960,9 +961,9 @@ DispatchResult processPackets(MqttConnection *connection, RoutingAccess access) 
         if (avail < header.total_len)
             return DispatchResult::Complete;
 
-        // Leave the first state-changing packet intact for exclusive dispatch.
-        // A read-only publish may still modify one destination's QoS state,
-        // serialized by that session's delivery lock.
+        // 遇到第一条需要写锁的报文就停止消费，保留整包供切换到写锁后继续处理。
+        // 路由读锁只保证路由结构稳定。投递时仍可能修改目标会话的 QoS 状态，
+        // 对同一会话的这些修改由该会话的投递锁串行化。
         if (access == RoutingAccess::Shared) {
             const bool publish = type == PacketType::Publish && !(header.flags & 1) &&
                                  ((header.flags >> 1) & 3) <= 1;
@@ -987,4 +988,4 @@ DispatchResult processPackets(MqttConnection *connection, RoutingAccess access) 
     }
 }
 
-} // namespace edgemq
+} // edgemq 命名空间

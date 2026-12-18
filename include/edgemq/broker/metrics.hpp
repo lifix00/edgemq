@@ -24,4 +24,4 @@ inline void countBytesOut(size_t n) {
 // 打印一行运行统计并 flush stdout
 void dumpMetrics(const BrokerState &state);
 
-} // namespace edgemq
+} // edgemq 命名空间

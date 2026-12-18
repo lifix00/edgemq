@@ -1,8 +1,0 @@
-function(add_all_single_cpp_executables)
-    file(GLOB cpp_sources CONFIGURE_DEPENDS "*.cpp")
-    foreach(src ${cpp_sources})
-        get_filename_component(name ${src} NAME_WE)
-        add_executable(${name} ${src})
-        target_link_libraries(${name} PRIVATE broker_core)
-    endforeach()
-endfunction()

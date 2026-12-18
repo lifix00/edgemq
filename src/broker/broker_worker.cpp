@@ -24,17 +24,17 @@ BrokerWorker::BrokerWorker(BrokerState &state) : state_(state) {
             run(std::move(stop));
         } catch (const std::exception &error) {
             fprintf(stderr, "worker thread failed: %s\n", error.what());
-            state_.failed = true;
+            state_.runtime.failed = true;
         } catch (...) {
             fprintf(stderr, "worker thread failed: unknown exception\n");
-            state_.failed = true;
+            state_.runtime.failed = true;
         }
     });
     ownerThread_ = thread_.get_id();
 }
 
 void BrokerWorker::wake() {
-    // A full nonblocking socket already has a pending notification.
+    // 非阻塞套接字写满说明已有通知等待读取，无需重复唤醒。
     while (write(wakeupWriter_.fd(), "w", 1) < 0 && errno == EINTR) {
     }
 }
@@ -44,8 +44,8 @@ MqttConnection *BrokerWorker::lookup(uintptr_t id) const {
     return it == channels_.end() || it->second->retired() ? nullptr : it->second;
 }
 
-// Multiple producers append whole frames under a short lock. One ID per channel
-// is sufficient, regardless of how many publishers target the same subscriber.
+// 多个投递方在锁内追加完整报文。即使多个发布者同时向同一订阅者投递，
+// 待处理队列也只需记录一次该通道的 ID。
 bool BrokerWorker::post(MqttConnection &connection, Parts parts) {
     size_t total = 0;
     for (auto part : parts) {
@@ -70,6 +70,7 @@ bool BrokerWorker::enqueue(MqttConnection &connection, Parts parts, size_t total
             return false;
         }
         if (!connection.inbox_.scheduled()) {
+            // 队列从空变为非空时才需要唤醒一次，后续通道由同一轮循环取走。
             notify = pendingChannels_.empty();
             try {
                 pendingChannels_.push_back(connection.channel_.id);
@@ -85,7 +86,7 @@ bool BrokerWorker::enqueue(MqttConnection &connection, Parts parts, size_t total
     return true;
 }
 
-// Only the owner (or the main thread after all joins) transfers bytes to output.
+// 只有所属线程可以将收件箱数据移入输出缓冲区。所有工作线程退出后，由主线程接手。
 bool BrokerWorker::collect(MqttConnection &connection, bool dequeue) {
     std::lock_guard lock(inboxMutex_);
     if (connection.inbox_.drain(connection.output_, state_.config.max_write_buffer, dequeue))
@@ -149,7 +150,7 @@ void BrokerWorker::attach(MqttConnection &connection) {
 }
 
 void BrokerWorker::detach(MqttConnection &connection) {
-    // Exclusive routing lock excludes post(), drainInbox() and channel reuse.
+    // 路由写锁保证此时没有线程并发投递、清空收件箱或复用通道。
     if (connection.inbox_.scheduled())
         std::erase(pendingChannels_, connection.channel_.id);
     channels_.erase(connection.channel_.id);
@@ -160,6 +161,8 @@ void BrokerWorker::detach(MqttConnection &connection) {
 }
 
 bool BrokerWorker::update(MqttConnection &connection, uint32_t flags) {
+    // 事件返回前连接可能已经关闭，文件描述符也可能被复用。
+    // 轮询器只保存通道 ID，处理时在读锁下查表，已失效的 ID 会被跳过。
     bool ok = poller_.watch(connection.fd(), reinterpret_cast<void *>(connection.channel_.id),
                             flags, connection.registeredEvents_ != 0);
     if (ok && !isOwner())
@@ -169,7 +172,7 @@ bool BrokerWorker::update(MqttConnection &connection, uint32_t flags) {
 
 void BrokerWorker::run(std::stop_token stop) {
     std::unique_lock init(state_.mutex);
-    TrafficScope scope(state_.workerTraffic.emplace_back());
+    TrafficScope scope(state_.metrics.workerTraffic.emplace_back());
     init.unlock();
     Poller::Event events[64];
     while (!stop.stop_requested()) {
@@ -177,7 +180,7 @@ void BrokerWorker::run(std::stop_token stop) {
         if (n < 0) {
             if (errno == EINTR)
                 continue;
-            state_.failed = true;
+            state_.runtime.failed = true;
             return;
         }
         {
@@ -196,8 +199,8 @@ void BrokerWorker::run(std::stop_token stop) {
                 events[i].data.ptr = connection;
                 BrokerServer::dispatchClient(events[i], &read);
             }
-            // Drain even if a saturated poll result omitted the wake descriptor.
-            // Reading the wake first prevents losing a concurrent notification.
+            // 即使本轮事件数组已满，未返回唤醒描述符，也要处理收件箱。
+            // 先读取唤醒通知再处理收件箱，避免误清除处理期间新到的通知。
             drainInbox();
         }
         if (state_.connections.hasRetired()) {
@@ -206,4 +209,4 @@ void BrokerWorker::run(std::stop_token stop) {
         }
     }
 }
-} // namespace edgemq
+} // edgemq 命名空间

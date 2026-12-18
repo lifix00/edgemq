@@ -22,10 +22,28 @@
 
 using namespace edgemq;
 namespace {
+TEST(SessionOwnership, RejectsForeignSubscriptionsAndClearsLocalIndex) {
+    BrokerConfig config{};
+    PersistenceChanges changes;
+    SubscriptionManager local(config, changes);
+    SubscriptionManager foreign(config, changes);
+    SessionManager sessions(config, changes, local);
+    auto *session = sessions.create("client", false, 30);
+    ASSERT_NE(session, nullptr);
+    ASSERT_EQ(local.add(session, "a", QoS::AtMostOnce), 0);
+    EXPECT_LT(foreign.add(session, "a", QoS::AtMostOnce), 0);
+    EXPECT_EQ(foreign.remove(session, "a"), 0);
+    foreign.removeAll(session);
+    EXPECT_EQ(local.count(), 1);
+    EXPECT_EQ(foreign.count(), 0);
+    sessions.remove(session);
+    EXPECT_EQ(local.count(), 0);
+}
+
 class BrokerTest : public ::testing::Test {
   protected:
     BrokerState state;
-    TrafficScope scope{state.mainTraffic};
+    TrafficScope scope{state.metrics.mainTraffic};
     void SetUp() override {}
 
     void TearDown() override {
@@ -488,7 +506,7 @@ TEST(TopicMatchTest, DistinguishesLevelsIncludingTrailingEmpty) {
 
 TEST(PersistenceTest, ShutdownReportsFinalWriteFailure) {
     BrokerState state;
-    TrafficScope scope{state.mainTraffic};
+    TrafficScope scope{state.metrics.mainTraffic};
     state.persistence.open("/nonexistent-edgemq-dir/state.bin");
     EXPECT_FALSE(state.persistence.shutdown());
     state.persistence.open(nullptr);

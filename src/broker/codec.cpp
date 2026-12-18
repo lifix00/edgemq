@@ -14,7 +14,7 @@ Decoded decode(std::span<const std::uint8_t> input) noexcept {
         if (!(byte & 0x80))
             return {Status::ready, {type, flags, value, i + 1, i + 1 + value}};
     }
-    // A continuation bit in the fourth byte cannot be completed legally.
+    // 剩余长度最多占四个字节。第四个字节仍设置延续位时，后续数据无法使其合法。
     return {Status::invalid};
 }
 

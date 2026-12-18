@@ -21,4 +21,4 @@ class AccessControl {
     bool canPublish(std::string_view user, std::string_view topic) const;
     bool canSubscribe(std::string_view user, std::string_view filter) const;
 };
-} // namespace edgemq
+} // edgemq 命名空间

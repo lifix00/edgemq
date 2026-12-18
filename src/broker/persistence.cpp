@@ -294,15 +294,16 @@ bool persistenceWriteNow(BrokerState &state, const std::string &path_) {
     return writeSnapshotFile(path_, *snapshot) == 0;
 }
 
-// Only immutable serialized snapshots cross the reactor/thread boundary.
-} // namespace
+} // 匿名命名空间
+
+// 主线程在路由写锁下生成完整快照。后台线程只写序列化后的字节，无需遍历正在变化的会话。
 class PersistenceService::SnapshotWriter {
     const std::string &path_;
     std::atomic<bool> &dirty_;
 
   public:
     explicit SnapshotWriter(PersistenceService &service)
-        : path_(service.path_), dirty_(service.dirty_) {}
+        : path_(service.path_), dirty_(service.changes_.dirty_) {}
 
   private:
     std::mutex mutex_;
@@ -318,7 +319,7 @@ class PersistenceService::SnapshotWriter {
         failed_ = true;
         dirty_ = true;
         if (state_)
-            state_->failed = true;
+            state_->runtime.failed = true;
     }
 
     void run(std::stop_token stop) noexcept {
@@ -361,6 +362,8 @@ class PersistenceService::SnapshotWriter {
         }
         {
             std::lock_guard lock(mutex_);
+            // 快照包含全部持久状态，新快照可直接覆盖尚未开始写入的旧快照。
+            // 正在写入的数据已移到写入线程的局部变量中，不受覆盖影响。
             pending_ = std::move(snapshot);
             has_pending_ = true;
         }
@@ -517,23 +520,17 @@ bool loadState(BrokerState &state, std::FILE *file) {
     return loadRetained(state, file) && loadSessions(state, file, *version);
 }
 
-} // namespace
-
-void PersistenceService::markDirty() {
-    if (!enabled_ || loading_)
-        return;
-    dirty_ = true;
-}
+} // 匿名命名空间
 
 bool PersistenceService::dirty() const {
-    return enabled_ && !loading_ && dirty_.load();
+    return changes_.enabled_ && !changes_.loading_ && changes_.dirty_.load();
 }
 
 // 主循环定期调用：合并短时间内的多次修改，生成一份快照并交给
 // 后台线程。序列化仍在主线程完成，保证读到的是一致状态；fsync
 // 和文件写入不在主线程执行。
 void PersistenceService::tick(edgemq::TimePoint now) {
-    if (!enabled_ || loading_ || !dirty_.load())
+    if (!dirty())
         return;
     if (lastSnapshot_ && now - *lastSnapshot_ < PersistenceCoalesce)
         return;
@@ -544,28 +541,28 @@ void PersistenceService::tick(edgemq::TimePoint now) {
         return;
     }
     lastSnapshot_ = now;
-    dirty_ = false;
+    changes_.dirty_ = false;
     writer_->submit(std::move(*snapshot));
 }
 
 // 停止后台线程，并同步写入最终状态。只在 Broker 正常退出时调用。
 bool PersistenceService::shutdown() {
-    if (!enabled_)
+    if (!changes_.enabled_)
         return true;
 
     writer_->stop();
     // 后台线程已经停止，主线程直接写最后一份完整状态。
     const bool ok = persistenceWriteNow(state, path_);
-    dirty_ = !ok;
+    changes_.dirty_ = !ok;
     return ok;
 }
 
 void PersistenceService::open(const char *path) {
     writer_->stop();
-    enabled_ = false;
-    loading_ = false;
+    changes_.enabled_ = false;
+    changes_.loading_ = false;
     path_.clear();
-    dirty_ = false;
+    changes_.dirty_ = false;
     lastSnapshot_.reset();
 
     if (!path || !*path)
@@ -575,12 +572,12 @@ void PersistenceService::open(const char *path) {
         return;
     }
     path_ = path;
-    enabled_ = true;
-    loading_ = true;
+    changes_.enabled_ = true;
+    changes_.loading_ = true;
 
     FilePtr file(std::fopen(path_.c_str(), "rb"));
     if (!file) {
-        loading_ = false;
+        changes_.loading_ = false;
         if (errno != ENOENT)
             perror("open state");
     } else {
@@ -596,15 +593,15 @@ void PersistenceService::open(const char *path) {
             fprintf(stderr, "state file '%s' is corrupt, starting empty\n", path_.c_str());
             state.sessions.clear();
             state.retained.clear();
-            loading_ = false;
+            changes_.loading_ = false;
             // 启动后台线程前先写回一个合法的空状态。
             persistenceWriteNow(state, path_);
         } else {
-            loading_ = false;
+            changes_.loading_ = false;
         }
     }
 
     writer_->start(state);
 }
 
-} // namespace edgemq
+} // edgemq 命名空间

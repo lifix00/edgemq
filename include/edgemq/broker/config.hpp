@@ -9,7 +9,7 @@ struct BrokerConfig {
     int io_threads{0};
     bool trace_packets{false};
     int max_sessions{1024}; // 持久会话上限，0 表示不限制
-    int max_retained{4096}; // retained 消息上限，0 表示不限制
+    int max_retained{4096}; // 保留消息上限，0 表示不限制
     int max_subscriptions{256}; // 每会话订阅上限，0 表示不限制
     std::size_t max_read_buffer{1024u * 1024u};
     std::size_t max_write_buffer{2u * 1024u * 1024u};
@@ -31,4 +31,4 @@ struct BrokerConfig {
     const char *acl_file{nullptr};
 };
 
-} // namespace edgemq
+} // edgemq 命名空间

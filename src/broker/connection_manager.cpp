@@ -9,9 +9,9 @@
 namespace edgemq {
 ConnectionManager::ConnectionManager(BrokerState &owner) : state(owner) {
 }
-// Exceptional teardown runs after workers join. Do not publish Wills from a destructor.
+// 异常退出时，工作线程已全部结束。析构函数只释放资源，不发布遗嘱。
 ConnectionManager::~ConnectionManager() {
-    // Iterative teardown avoids recursion for large connection counts.
+    // 逐个拆开链表，避免大量连接沿着 unique_ptr 递归析构导致栈溢出。
     while (activeHead_) {
         auto current = std::move(activeHead_);
         activeHead_ = std::move(current->links_.next);
@@ -24,13 +24,13 @@ MqttConnection *ConnectionManager::create(edgemq::Socket socket) {
     if (!connection ||
         !connection->input_.reserveTail(initialBufferBytes, state.config.max_read_buffer) ||
         !connection->output_.reserveTail(initialBufferBytes, state.config.max_write_buffer) ||
-        !connection->transport_.initialize(state.tls.get()))
+        !connection->transport_.initialize(state.security.tls.get()))
         return nullptr;
     if (activeHead_)
         activeHead_->links_.previous = connection.get();
     connection->links_.next = std::move(activeHead_);
     activeHead_ = std::move(connection);
-    ++state.accepted;
+    ++state.metrics.accepted;
     return activeHead_.get();
 }
 
@@ -41,7 +41,7 @@ void ConnectionManager::destroy(MqttConnection *connection) {
     if (!connection)
         return;
 
-    // Keep the object alive through session cleanup and Will delivery.
+    // 先将节点移出活动链表，用局部变量保持对象存活，直到会话清理和遗嘱发布完成。
     auto *previous = connection->links_.previous;
     auto &link = previous ? previous->links_.next : activeHead_;
     auto retiring = std::move(link);
@@ -61,11 +61,11 @@ void ConnectionManager::destroy(MqttConnection *connection) {
     // 异常断开时发布 Will；正常 DISCONNECT 已提前 clear
     publishWill(connection);
 
-    ++state.closed;
+    ++state.metrics.closed;
 }
 
-// Workers only retire the channel. Unregister and free with exclusive access,
-// after every reader of this generation has left its dispatch scope.
+// retire 只标记并入队，当前批次的其他事件可能仍引用该对象。
+// 主线程或工作线程取得路由写锁后，才能在 reclaimRetired 中注销通道并释放内存。
 void ConnectionManager::retire(MqttConnection *connection) {
     if (!connection || &connection->broker() != &state || connection->retired_.exchange(true))
         return;
@@ -78,6 +78,8 @@ void ConnectionManager::retire(MqttConnection *connection) {
 
 void ConnectionManager::reclaimRetired() {
     auto &head = retiredHead_;
+    // 多个线程用头插法提交待回收连接。一次取走整批，反转后按入队顺序清理。
+    // 清理过程中发布遗嘱也可能触发其他连接关闭，因此要反复取到队列为空。
     while (auto *list = head.exchange(nullptr, std::memory_order_acquire)) {
         MqttConnection *fifo = nullptr;
         while (list) {
@@ -108,4 +110,4 @@ void ConnectionManager::expireIdleClients(edgemq::TimePoint now) {
         }
     }
 }
-} // namespace edgemq
+} // edgemq 命名空间
