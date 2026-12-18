@@ -13,11 +13,11 @@
 #include <vector>
 
 namespace edgemq {
-class EventLoop;
+class BrokerWorker;
 struct BrokerState;
-struct TcpConnection;
-struct Channel {
-    EventLoop *owner{};
+class MqttConnection;
+struct WorkerChannel {
+    BrokerWorker *owner{};
     uintptr_t id{};
 };
 
@@ -36,35 +36,35 @@ class Timer {
 
 // Registration and removal require the routing write lock. Consumers resolve
 // channel IDs under a routing read lock, never raw pointers across lock changes.
-class EventLoop {
+class BrokerWorker {
     BrokerState &state_;
     Poller poller_;
-    Socket reader_{-1}, writer_{-1};
-    std::unordered_map<uintptr_t, TcpConnection *> channels_;
-    uintptr_t next_{1};
-    std::thread::id owner_;
+    Socket wakeupReader_{-1}, wakeupWriter_{-1};
+    std::unordered_map<uintptr_t, MqttConnection *> channels_;
+    uintptr_t nextChannelId_{1};
+    std::thread::id ownerThread_;
     std::mutex inboxMutex_;
-    std::vector<uintptr_t> pending_, ready_;
+    std::vector<uintptr_t> pendingChannels_, readyChannels_;
     // Declared last so it is destroyed first (reverse declaration order);
     // stop()/wake() still provide explicit shutdown before other members.
     std::jthread thread_;
     void drainInbox();
     void wake();
     void run(std::stop_token stop);
-    bool enqueue(TcpConnection &, std::initializer_list<std::span<const uint8_t>>, size_t);
+    bool enqueue(MqttConnection &, std::initializer_list<std::span<const uint8_t>>, size_t);
 
   public:
-    explicit EventLoop(BrokerState &);
-    ~EventLoop();
+    explicit BrokerWorker(BrokerState &);
+    ~BrokerWorker();
     void stop();
-    void attach(TcpConnection &);
-    void detach(TcpConnection &);
-    TcpConnection *lookup(uintptr_t id) const;
+    void attach(MqttConnection &);
+    void detach(MqttConnection &);
+    MqttConnection *lookup(uintptr_t id) const;
     using Parts = std::initializer_list<std::span<const uint8_t>>;
-    bool post(TcpConnection &, Parts parts);
-    bool postReserved(TcpConnection &, std::span<const uint8_t> bytes);
-    bool collect(TcpConnection &, bool dequeue = false);
-    bool update(TcpConnection &, uint32_t flags);
-    bool isOwner() const { return owner_ == std::this_thread::get_id(); }
+    bool post(MqttConnection &, Parts parts);
+    bool postReserved(MqttConnection &, std::span<const uint8_t> bytes);
+    bool collect(MqttConnection &, bool dequeue = false);
+    bool update(MqttConnection &, uint32_t flags);
+    bool isOwner() const { return ownerThread_ == std::this_thread::get_id(); }
 };
 } // namespace edgemq

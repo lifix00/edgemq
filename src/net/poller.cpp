@@ -4,10 +4,6 @@
 #include <unistd.h>
 
 namespace edgemq {
-Poller &reactor() {
-    static Poller instance;
-    return instance;
-}
 #ifdef __linux__
 Poller::Poller() : fd_(epoll_create1(EPOLL_CLOEXEC)) {
     if (fd_.get() < 0)

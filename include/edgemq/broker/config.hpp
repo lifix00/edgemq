@@ -31,8 +31,4 @@ struct BrokerConfig {
     const char *acl_file{nullptr};
 };
 
-extern BrokerConfig g_config;
-
-void config_defaults();
-
 } // namespace edgemq

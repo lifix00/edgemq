@@ -1,7 +1,7 @@
 #include "edgemq/broker/config.hpp"
-#include "edgemq/broker/connection.hpp"
 #include "edgemq/broker/metrics.hpp"
 #include "edgemq/broker/mqtt.hpp"
+#include "edgemq/broker/mqtt_connection.hpp"
 #include "edgemq/broker/retained.hpp"
 #include "edgemq/broker/server.hpp"
 #include "edgemq/broker/subscription.hpp"
@@ -36,27 +36,24 @@ TEST(TimerTest, SkipsMissedPeriodsAndHonorsDisabledTimer) {
 
 TEST(RoutingTest, IndependentSessionAndTrieInstances) {
     BrokerState a, b;
-    StateScope active(a);
-    config_defaults();
-    ASSERT_NE(session_create("station", 1, 0), nullptr);
-    ASSERT_TRUE(a.trie.topic_trie_find_or_create("ems/+"));
-    {
-        StateScope other(b);
-        EXPECT_EQ(session_find("station"), nullptr);
-        EXPECT_EQ(b.trie.topic_trie_find("ems/+"), nullptr);
-    }
-    EXPECT_TRUE(session_find("station"));
-    session_clear_all();
+    auto *session = a.sessions.create("station", true, 0);
+    ASSERT_NE(session, nullptr);
+    ASSERT_EQ(a.subscriptions.add(session, "ems/+", QoS::AtMostOnce), 0);
+    EXPECT_EQ(b.sessions.find("station"), nullptr);
+    EXPECT_EQ(b.subscriptions.count(), 0);
+    EXPECT_EQ(a.subscriptions.count(), 1);
+    a.sessions.clear();
+    EXPECT_EQ(a.subscriptions.count(), 0);
 }
 
 namespace {
 struct TwoLoops : testing::Test {
     BrokerState state;
-    StateScope scope{state};
-    EventLoop first{state}, second{state};
+    TrafficScope scope{state.mainTraffic};
+    BrokerWorker first{state}, second{state};
     Socket sub{-1}, pub{-1};
 
-    void attach(EventLoop &loop, Socket &peer, uint8_t id) {
+    void registerPeer(BrokerWorker &loop, Socket &peer) {
         int pair[2];
         ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, pair), 0);
         peer = Socket(pair[0]);
@@ -64,11 +61,14 @@ struct TwoLoops : testing::Test {
         server.setNonBlocking(true);
         {
             std::lock_guard lock(state.mutex);
-            auto *c = connection_create(std::move(server));
+            auto *c = state.connections.create(std::move(server));
             ASSERT_TRUE(c);
-            metrics_connection_opened();
+
             loop.attach(*c);
         }
+    }
+    void attach(BrokerWorker &loop, Socket &peer, uint8_t id) {
+        ASSERT_NO_FATAL_FAILURE(registerPeer(loop, peer));
         exchangePacket(peer, {0x10, 13, 0, 4, 'M', 'Q', 'T', 'T', 4, 2, 0, 60, 0, 1, id},
                        {0x20, 2, 0, 0});
     }
@@ -87,15 +87,15 @@ struct TwoLoops : testing::Test {
     void TearDown() override {
         first.stop();
         second.stop();
-        for (auto *c = connection_first(); c; c = connection_next(c))
-            connection_mark_dead(c);
-        connection_reap_dead();
-        session_clear_all();
+        for (auto *c = state.connections.first(); c; c = state.connections.next(c))
+            state.connections.retire(c);
+        state.connections.reclaimRetired();
+        state.sessions.clear();
     }
 };
 
 TEST_F(TwoLoops, IndependentPublishAndDeliveryProgressUnderRoutingReadLock) {
-    config_defaults();
+
     ASSERT_NO_FATAL_FAILURE(attach(first, sub, 's'));
     ASSERT_NO_FATAL_FAILURE(attach(second, pub, 'p'));
     ASSERT_NO_FATAL_FAILURE(exchangePacket(sub, {0x82, 6, 0, 1, 0, 1, 'a', 0}, {0x90, 3, 0, 1, 0}));
@@ -107,42 +107,58 @@ TEST_F(TwoLoops, IndependentPublishAndDeliveryProgressUnderRoutingReadLock) {
 }
 
 TEST_F(TwoLoops, ForeignDeliveryIsBoundedAndDoesNotTouchTheOwnerBuffer) {
-    config_defaults();
+
     ASSERT_NO_FATAL_FAILURE(attach(first, sub, 's'));
     std::lock_guard lock(state.mutex);
-    auto *c = session_find("s")->conn;
-    g_config.max_write_buffer = 6;
+    auto *c = state.sessions.find("s")->connection();
+    state.config.max_write_buffer = 6;
     const uint8_t value = 'x';
-    ASSERT_EQ(mqtt_send_publish(
+    ASSERT_EQ(sendPublish(
                   c, {"a", std::span<const uint8_t>{&value, 1}, QoS::AtMostOnce, false, false, 0}),
               0);
-    EXPECT_EQ(c->output.size(), 0u);
-    EXPECT_LT(mqtt_send_publish(
+    EXPECT_EQ(c->pendingOutput(), 0u);
+    EXPECT_LT(sendPublish(
                   c, {"a", std::span<const uint8_t>{&value, 1}, QoS::AtMostOnce, false, false, 0}),
               0);
 }
 
 TEST_F(TwoLoops, RetiredInboxCannotReachReplacementChannel) {
-    config_defaults();
+
     ASSERT_NO_FATAL_FAILURE(attach(first, sub, 's'));
     {
         std::lock_guard lock(state.mutex);
-        auto *c = session_find("s")->conn;
-        const auto id = c->channel.id;
+        auto *c = state.sessions.find("s")->connection();
+        const auto id = c->channel().id;
         const uint8_t value = 'x';
-        ASSERT_EQ(mqtt_send_publish(c, {"a", std::span<const uint8_t>{&value, 1}, QoS::AtMostOnce,
-                                        false, false, 0}),
+        ASSERT_EQ(sendPublish(c, {"a", std::span<const uint8_t>{&value, 1}, QoS::AtMostOnce, false,
+                                  false, 0}),
                   0);
-        connection_mark_dead(c);
-        connection_reap_dead();
+        state.connections.retire(c);
+        state.connections.reclaimRetired();
         EXPECT_EQ(first.lookup(id), nullptr);
     }
     ASSERT_NO_FATAL_FAILURE(attach(first, sub, 's'));
     ASSERT_NO_FATAL_FAILURE(exchangePacket(sub, {0xc0, 0}, {0xd0, 0}));
 }
 
+TEST_F(TwoLoops, CleanTakeoverDiscardsConcurrentSubscription) {
+    ASSERT_NO_FATAL_FAILURE(attach(first, sub, 's'));
+    ASSERT_NO_FATAL_FAILURE(registerPeer(second, pub));
+    {
+        // Both packets need exclusive dispatch. Neither can commit until we unlock.
+        std::shared_lock reader(state.mutex);
+        ASSERT_NO_FATAL_FAILURE(exchangePacket(sub, {0x82, 6, 0, 1, 0, 1, 'a', 0}, {}));
+        ASSERT_NO_FATAL_FAILURE(
+            exchangePacket(pub, {0x10, 13, 0, 4, 'M', 'Q', 'T', 'T', 4, 2, 0, 60, 0, 1, 's'}, {}));
+    }
+    ASSERT_NO_FATAL_FAILURE(exchangePacket(pub, {}, {0x20, 2, 0, 0}));
+    ASSERT_NO_FATAL_FAILURE(exchangePacket(pub, {0xc0, 0}, {0xd0, 0}));
+    std::shared_lock reader(state.mutex);
+    EXPECT_EQ(state.subscriptions.count(), 0);
+}
+
 TEST_F(TwoLoops, MixedQosAndControlPacketsPreserveDeliveryOrder) {
-    config_defaults();
+
     ASSERT_NO_FATAL_FAILURE(attach(first, sub, 's'));
     ASSERT_NO_FATAL_FAILURE(attach(second, pub, 'p'));
     ASSERT_NO_FATAL_FAILURE(exchangePacket(sub, {0x82, 6, 0, 1, 0, 1, 'a', 1}, {0x90, 3, 0, 1, 1}));
@@ -158,7 +174,7 @@ TEST_F(TwoLoops, MixedQosAndControlPacketsPreserveDeliveryOrder) {
 }
 
 TEST_F(TwoLoops, OrderedCrossThreadDelivery) {
-    config_defaults();
+
     ASSERT_NO_FATAL_FAILURE(attach(first, sub, 's'));
     ASSERT_NO_FATAL_FAILURE(attach(second, pub, 'p'));
     ASSERT_NO_FATAL_FAILURE(exchangePacket(sub, {0x82, 6, 0, 1, 0, 1, 'a', 0}, {0x90, 3, 0, 1, 0}));
@@ -184,7 +200,7 @@ TEST(Gateway, ChecksModbusEnvelopeAndDecodesSignedRegisters) {
 }
 
 TEST_F(TwoLoops, ModbusToBrokerWithRetainedAlarm) {
-    config_defaults();
+
     int pair[2];
     ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, pair), 0);
     Socket source(pair[0]), device(pair[1]);
@@ -202,18 +218,93 @@ TEST_F(TwoLoops, ModbusToBrokerWithRetainedAlarm) {
     server.setNonBlocking(true);
     {
         std::lock_guard lock(state.mutex);
-        auto *c = connection_create(std::move(server));
+        auto *c = state.connections.create(std::move(server));
         ASSERT_TRUE(c);
-        metrics_connection_opened();
+
         second.attach(*c);
     }
     timeval timeout{2, 0};
     ASSERT_EQ(setsockopt(pub.fd(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout), 0);
     ASSERT_NO_THROW(ems::publish(pub.fd(), sample));
     std::lock_guard lock(state.mutex);
-    ASSERT_EQ(retained_count(), 2);
-    const auto &alarm = retained_messages().back();
+    ASSERT_EQ(state.retained.count(), 2);
+    const auto &alarm = state.retained.messages().back();
     EXPECT_EQ(alarm.topic, "ems/station01/alarm");
     EXPECT_EQ(std::string(alarm.payload.begin(), alarm.payload.end()), "high_temperature");
-    retained_clear_all();
+    state.retained.clear();
+}
+
+TEST(TcpConnectionTest, PlainStreamWorksWithoutBrokerState) {
+    int pair[2];
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, pair), 0);
+    Socket peer(pair[0]);
+    Socket server(pair[1]);
+    server.setNonBlocking(true);
+    TcpConnection stream(std::move(server));
+    ASSERT_TRUE(stream.initialize());
+    ASSERT_TRUE(stream.ready());
+    char byte{};
+    EXPECT_EQ(stream.read(&byte, 1), -1);
+    EXPECT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK);
+    ASSERT_EQ(write(peer.fd(), "a", 1), 1);
+    ASSERT_EQ(stream.read(&byte, 1), 1);
+    EXPECT_EQ(byte, 'a');
+    ASSERT_EQ(stream.write("b", 1), 1);
+    ASSERT_EQ(read(peer.fd(), &byte, 1), 1);
+    EXPECT_EQ(byte, 'b');
+}
+
+TEST(ConnectionManagerTest, DoubleRetirementPreservesOtherConnections) {
+    BrokerState state;
+    TrafficScope scope(state.mainTraffic);
+
+    auto &connections = state.connections;
+    auto *first = connections.create(Socket::createTcp());
+    auto *second = connections.create(Socket::createTcp());
+    auto *third = connections.create(Socket::createTcp());
+    ASSERT_TRUE(first && second && third);
+    connections.retire(second);
+    connections.retire(second);
+    connections.reclaimRetired();
+    EXPECT_EQ(connections.first(), third);
+    EXPECT_EQ(connections.next(third), first);
+    EXPECT_FALSE(connections.hasRetired());
+    connections.retire(first);
+    connections.retire(third);
+    connections.reclaimRetired();
+    EXPECT_EQ(connections.first(), nullptr);
+}
+
+TEST(RoutingTest, SeparateBrokerLimitsAndSubscriptionOwnership) {
+    BrokerState first, second;
+    first.config.max_subscriptions = 1;
+    auto *a = first.sessions.create("client", false, 30);
+    auto *b = second.sessions.create("client", false, 30);
+    ASSERT_TRUE(a && b);
+    EXPECT_LT(second.subscriptions.add(a, "foreign", QoS::AtMostOnce), 0);
+    ASSERT_EQ(first.subscriptions.add(a, "a", QoS::AtMostOnce), 0);
+    EXPECT_EQ(first.subscriptions.add(a, "a", QoS::AtLeastOnce), 0);
+    EXPECT_LT(first.subscriptions.add(a, "b", QoS::AtMostOnce), 0);
+    ASSERT_EQ(second.subscriptions.add(b, "a", QoS::AtMostOnce), 0);
+    ASSERT_EQ(second.subscriptions.add(b, "b", QoS::AtMostOnce), 0);
+    EXPECT_EQ(first.subscriptions.remove(a, "a"), 1);
+    EXPECT_EQ(first.subscriptions.count(), 0);
+    EXPECT_EQ(second.subscriptions.count(), 2);
+    second.sessions.remove(b);
+    EXPECT_EQ(second.subscriptions.count(), 0);
+}
+
+TEST(ConnectionManagerTest, ScopeExitClosesUnreclaimedSockets) {
+    int pair[2];
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, pair), 0);
+    Socket peer(pair[0]);
+    peer.setNonBlocking(true);
+    {
+        BrokerState state;
+        auto *client = state.connections.create(Socket(pair[1]));
+        ASSERT_NE(client, nullptr);
+        state.connections.retire(client);
+    }
+    char byte;
+    EXPECT_EQ(read(peer.fd(), &byte, 1), 0);
 }

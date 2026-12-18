@@ -33,7 +33,7 @@ void MatchTopic(benchmark::State &state) {
     TopicTrie trie;
     Subscription marker{};
     auto insert = [&](const std::string &filter) {
-        auto *node = trie.topic_trie_find_or_create(filter.c_str());
+        auto *node = trie.findOrCreate(filter.c_str());
         if (node)
             node->subscribers = &marker;
         return node != nullptr;
@@ -42,9 +42,7 @@ void MatchTopic(benchmark::State &state) {
     for (int i = 0; ok && i < state.range(0); ++i)
         ok = insert("ems/" + std::to_string(i) + "/soc");
     const auto topic = "ems/" + std::to_string(state.range(0) / 2) + "/soc";
-    auto match = [&] {
-        return trie.topic_trie_match(topic.data(), topic.size(), countHit, nullptr);
-    };
+    auto match = [&] { return trie.match(topic.data(), topic.size(), countHit, nullptr); };
     if (!ok || match() != 3) {
         state.SkipWithError("Expected one exact and two wildcard matches");
     } else {
@@ -53,7 +51,7 @@ void MatchTopic(benchmark::State &state) {
             benchmark::DoNotOptimize(hits);
         }
     }
-    trie.topic_trie_init();
+    trie.clear();
 }
 BENCHMARK(MatchTopic)->Arg(100)->Arg(20000);
 } // namespace

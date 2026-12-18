@@ -1,10 +1,17 @@
 #pragma once
+#include "edgemq/broker/acl.hpp"
+#include "edgemq/broker/config.hpp"
+#include "edgemq/broker/connection_manager.hpp"
+#include "edgemq/broker/persistence.hpp"
 #include "edgemq/broker/retained.hpp"
 #include "edgemq/broker/session.hpp"
-#include "edgemq/broker/topic_trie.hpp"
+#include "edgemq/broker/subscription.hpp"
+#include "edgemq/net/poller.hpp"
+#include "edgemq/net/tcp_connection.hpp"
 #include <atomic>
 #include <cassert>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -13,27 +20,6 @@
 #include <unordered_map>
 
 namespace edgemq {
-
-// 透明哈希：find(string_view) 不再为每次查找构造临时 std::string。
-struct StringHash {
-    using is_transparent = void;
-    std::size_t operator()(std::string_view value) const noexcept {
-        return std::hash<std::string_view>{}(value);
-    }
-    std::size_t operator()(const std::string &value) const noexcept {
-        return operator()(std::string_view(value));
-    }
-    std::size_t operator()(const char *value) const noexcept {
-        return operator()(std::string_view(value));
-    }
-};
-
-struct SessionManager {
-    std::unordered_map<std::string, std::unique_ptr<Session>, StringHash, std::equal_to<>> entries;
-    std::atomic<std::uint64_t> sequence{};
-
-    Session *find(std::string_view id) const;
-};
 
 // Only the corresponding event loop writes a shard. The stats snapshot reads
 // all shards under the routing write lock, including those of stopped loops.
@@ -51,42 +37,29 @@ struct BrokerState {
     unsigned long long accepted{}, closed{};
     TrafficCounters mainTraffic;
     std::list<TrafficCounters> workerTraffic;
-    SessionManager sessions;
-    std::list<RetainedMessage> retained;
-    TcpConnection *connections{};
-    std::atomic<TcpConnection *> deadHead{};
-    TopicTrie trie;
-    Subscription *head{}, *tail{};
-    int count{};
+    BrokerConfig config;
+    AccessControl acl;
+    TlsContext tls;
+    Poller poller;
+    PersistenceService persistence{*this};
+    SubscriptionManager subscriptions{*this};
+    SessionManager sessions{*this};
+    RetainedStore retained{*this};
+    ConnectionManager connections{*this};
 };
 
-class StateScope {
-    inline static thread_local BrokerState *active_ = nullptr;
-    inline static thread_local TrafficCounters *traffic_ = nullptr;
-    BrokerState *previous_ = active_;
-    TrafficCounters *previousTraffic_ = traffic_;
+// Per-thread counters only. Routing and state ownership are explicit.
+class TrafficScope {
+    inline static thread_local TrafficCounters *current_{};
+    TrafficCounters *previous_ = current_;
 
   public:
-    explicit StateScope(BrokerState &state, TrafficCounters *traffic = nullptr) {
-        active_ = &state;
-        traffic_ = traffic ? traffic : &state.mainTraffic;
-    }
+    explicit TrafficScope(TrafficCounters &counters) { current_ = &counters; }
+    TrafficScope(const TrafficScope &) = delete;
+    ~TrafficScope() { current_ = previous_; }
     static TrafficCounters &traffic() {
-        assert(traffic_);
-        return *traffic_;
-    }
-    StateScope(const StateScope &) = delete;
-    ~StateScope() {
-        active_ = previous_;
-        traffic_ = previousTraffic_;
-    }
-    static BrokerState &current() {
-        assert(active_);
-        return *active_;
+        assert(current_);
+        return *current_;
     }
 };
-inline BrokerState &brokerState() {
-    return StateScope::current();
-}
-
 } // namespace edgemq

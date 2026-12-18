@@ -131,13 +131,13 @@ static void node_free_recursive(TopicNode *n) {
     }
 }
 
-void TopicTrie::topic_trie_init(void) {
+void TopicTrie::clear(void) {
     node_free_recursive(root_.children);
     root_ = {};
     memset(edges_, 0, sizeof(edges_));
 }
 
-void TopicTrie::topic_trie_prune(TopicNode *node) {
+void TopicTrie::prune(TopicNode *node) {
     while (node && node != &root_ && !node->children && !node->subscribers) {
         TopicNode *parent = node->parent;
         edge_remove(node);
@@ -149,44 +149,42 @@ void TopicTrie::topic_trie_prune(TopicNode *node) {
 
 // ==== 路径查找/创建 ====
 
-TopicNode *TopicTrie::topic_trie_find(const char *filter) {
-    if (!filter)
+TopicNode *TopicTrie::find(std::string_view filter) {
+    if (filter.empty())
         return nullptr;
 
     TopicNode *cur = &root_;
-    const char *p = filter;
 
     for (;;) {
-        const char *slash = strchr(p, '/');
-        size_t len = slash ? (size_t)(slash - p) : strlen(p);
+        const auto slash = filter.find('/');
+        const auto level = filter.substr(0, slash);
 
-        TopicNode *child = edge_find(cur, p, len);
+        TopicNode *child = edge_find(cur, level.data(), level.size());
         if (!child)
             return nullptr;
         cur = child;
 
-        if (!slash)
+        if (slash == filter.npos)
             return cur;
-        p = slash + 1;
+        filter.remove_prefix(slash + 1);
     }
 }
 
 // 找到路径，缺失的节点补建；失败时回滚本次新建的整条链
-TopicNode *TopicTrie::topic_trie_find_or_create(const char *filter) {
-    if (!filter)
+TopicNode *TopicTrie::findOrCreate(std::string_view filter) {
+    if (filter.empty())
         return nullptr;
 
     TopicNode *cur = &root_;
     TopicNode *first_new = nullptr;
-    const char *p = filter;
 
     for (;;) {
-        const char *slash = strchr(p, '/');
-        size_t len = slash ? (size_t)(slash - p) : strlen(p);
+        const auto slash = filter.find('/');
+        const auto level = filter.substr(0, slash);
 
-        TopicNode *child = edge_find(cur, p, len);
+        TopicNode *child = edge_find(cur, level.data(), level.size());
         if (!child) {
-            child = node_create(cur, p, len);
+            child = node_create(cur, level.data(), level.size());
             if (!child) {
                 if (first_new)
                     rollback_new_chain(first_new);
@@ -197,9 +195,9 @@ TopicNode *TopicTrie::topic_trie_find_or_create(const char *filter) {
         }
         cur = child;
 
-        if (!slash)
+        if (slash == filter.npos)
             break;
-        p = slash + 1;
+        filter.remove_prefix(slash + 1);
     }
 
     return cur;
@@ -249,8 +247,7 @@ int TopicTrie::trie_match_deliver(TopicNode *node, const char *cursor, size_t re
     return delivered;
 }
 
-int TopicTrie::topic_trie_match(const char *topic, size_t topic_len, TopicMatchCallback cb,
-                                void *ctx) {
+int TopicTrie::match(const char *topic, size_t topic_len, TopicMatchCallback cb, void *ctx) {
     if (!topic || !cb)
         return 0;
     return trie_match_deliver(&root_, topic, topic_len, 1, cb, ctx);

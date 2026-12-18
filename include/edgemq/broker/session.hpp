@@ -6,9 +6,11 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -17,7 +19,7 @@
 
 namespace edgemq {
 
-struct TcpConnection;
+class MqttConnection;
 struct Subscription;
 
 inline constexpr std::size_t MaxInflight = 1024;
@@ -139,72 +141,120 @@ template <class Entry, size_t Limit> class PendingPackets {
 
 // 会话：clean_session=false 时在连接断开后继续存在。
 // 订阅、inflight、离线队列都归属于会话，而不是某一次连接。
-struct Session {
-    char client_id[MaxClientIdLen]{};
-    bool clean_session{};
-    std::uint16_t keep_alive{};
+class SessionManager;
+class Session {
+    SessionManager &owner_;
+    MqttConnection *connection_{};
+    std::mutex deliveryMutex_;
 
-    TcpConnection *conn{}; // nullptr 表示当前离线
+  public:
+    explicit Session(SessionManager &owner) : owner_(owner) {}
+    MqttConnection *connection() const { return connection_; }
+    [[nodiscard]] auto lockDelivery() { return std::unique_lock(deliveryMutex_); }
+    void attach(MqttConnection &);
+    void detach();
+    void releaseForClose();
+    void markOffline();
+    void touch();
 
-    // Concurrent publishers may update the same outbound QoS state.
-    std::mutex deliveryMutex;
-    std::uint16_t next_packet_id{1};
-    PendingPackets<InflightEntry, MaxInflight> inflight;
+  private:
+    friend class SessionManager;
+    friend class SubscriptionManager;
+    char clientId_[MaxClientIdLen]{};
+    bool cleanSession_{};
+    std::uint16_t keepAliveSeconds_{};
+
+    std::uint16_t nextPacketId_{1};
+    PendingPackets<InflightEntry, MaxInflight> inflight_;
 
     // 空队列零堆分配，元素地址稳定；离线会话大量存在时不承担 deque 的块开销。
-    std::list<QueuedMessage> offline_queue;
+    std::list<QueuedMessage> offlineQueue_;
 
-    PendingPackets<IncomingQoS2Entry, MaxIncomingQoS2> incoming_qos2;
+    PendingPackets<IncomingQoS2Entry, MaxIncomingQoS2> incomingQos2_;
 
-    // 订阅归属于会话，由 subscription.cpp 维护这两个字段：
-    // subscriptions 是该会话的订阅链表头，subscription_count 用于 O(1) 上限检查。
-    Subscription *subscriptions{};
-    std::size_t subscription_count{};
+    // SubscriptionManager 持有订阅，以下为会话内索引：
+    // firstSubscription_ 是该会话的订阅链表头，subscriptionCount_ 用于 O(1) 上限检查。
+    Subscription *firstSubscription_{};
+    std::size_t subscriptionCount_{};
 
-    std::uint64_t last_active_seq{}; // LRU 淘汰用（单调递增序号）
-    edgemq::WallTimePoint offline_since{}; // 离线起始时间（wall clock），默认值 = 在线
+    std::uint64_t activitySequence_{}; // LRU 淘汰用（单调递增序号）
+    edgemq::WallTimePoint offlineSince_{}; // 离线起始时间（wall clock），默认值 = 在线
+  public:
+    const char *clientId() const { return clientId_; }
+    bool clean() const { return cleanSession_; }
+    auto keepAlive() const { return keepAliveSeconds_; }
+    auto offlineSince() const { return offlineSince_; }
+    auto nextPacketId() const { return nextPacketId_; }
+    void restorePacketId(std::uint16_t id) { nextPacketId_ = id ? id : 1; }
+    void restoreOfflineSince(WallTimePoint time) { offlineSince_ = time; }
+    auto subscriptionCount() const { return subscriptionCount_; }
+    const Subscription *firstSubscription() const { return firstSubscription_; }
+    auto pendingDeliveries() {
+        return std::ranges::subrange(inflight_.begin(), inflight_.end(), inflight_.size());
+    }
+    const auto &incomingPackets() const { return incomingQos2_; }
+    const auto &queuedMessages() const { return offlineQueue_; }
+    InflightEntry *promoteQueued();
+    // ==== 出站 QoS1/2：Packet ID 与未确认消息 ====
+    std::uint16_t allocatePacketId();
+    InflightEntry *findInflight(std::uint16_t packet_id);
+    InflightEntry *addInflight(std::uint16_t packet_id, QoS qos, bool retain,
+                               std::string_view topic, std::span<const std::uint8_t> payload);
+    int removeInflight(std::uint16_t packet_id);
+
+    // ==== 入站 QoS2 ====
+    IncomingQoS2Entry *findIncoming(std::uint16_t packet_id);
+    IncomingQoS2Entry *addIncoming(std::uint16_t packet_id, bool retain, std::string_view topic,
+                                   std::span<const std::uint8_t> payload);
+    int removeIncoming(std::uint16_t packet_id);
+
+    // ==== 离线队列 ====
+    int enqueue(std::string_view topic, std::span<const std::uint8_t> payload, QoS qos,
+                bool retain);
+    QueuedMessage *frontQueued();
+};
+WallTimePoint wallNow();
+// 透明哈希：find(string_view) 不再为每次查找构造临时 std::string。
+struct StringHash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view value) const noexcept {
+        return std::hash<std::string_view>{}(value);
+    }
+    std::size_t operator()(const std::string &value) const noexcept {
+        return operator()(std::string_view(value));
+    }
+    std::size_t operator()(const char *value) const noexcept {
+        return operator()(std::string_view(value));
+    }
 };
 
-// ==== 会话表 ====
-void session_store_init();
-Session *session_find(std::string_view client_id);
-Session *session_create(std::string_view client_id, bool clean_session, std::uint16_t keep_alive);
-void session_destroy(Session *s);
+struct BrokerState;
+class SessionManager {
+    BrokerState &state;
+    std::unordered_map<std::string, std::unique_ptr<Session>, StringHash, std::equal_to<>> entries;
+    std::atomic<std::uint64_t> sequence{};
+    std::uint32_t nextClientId_{};
+    friend class Session;
+    void touch(Session *);
+    int evictOldest();
 
-void session_attach(Session *s, TcpConnection *c);
-void session_detach(Session *s);
-void session_mark_offline(Session *s);
+  public:
+    explicit SessionManager(BrokerState &owner) : state(owner) {}
+    auto begin() const { return entries.begin(); }
+    auto end() const { return entries.end(); }
+    std::uint32_t nextClientId() { return ++nextClientId_; }
+    struct ConnectResult {
+        Session *session{};
+        bool resumed{};
+    };
+    ConnectResult connect(MqttConnection &, const char *clientId, bool clean,
+                          std::uint16_t keepAlive);
+    Session *find(std::string_view id) const;
+    Session *create(std::string_view id, bool clean, std::uint16_t keepAlive);
+    void remove(Session *);
+    void clear();
 
-void session_clear_all();
-// 更新活跃顺序，并为持久会话请求快照。
-void session_touch(Session *s);
-int session_persistent_count();
-
-// 会话过期：wall clock，供持久化和离线扫描使用
-edgemq::WallTimePoint session_wall_now();
-void session_expire_offline(edgemq::WallTimePoint now);
-
-// ==== 出站 QoS1：packet id 与 inflight ====
-std::uint16_t session_alloc_packet_id(Session *s);
-InflightEntry *session_inflight_find(Session *s, std::uint16_t packet_id);
-InflightEntry *session_inflight_add(Session *s, std::uint16_t packet_id, QoS qos, bool retain,
-                                    std::string_view topic, std::span<const std::uint8_t> payload);
-int session_inflight_remove(Session *s, std::uint16_t packet_id);
-void session_inflight_clear(Session *s);
-
-// ==== 入站 QoS2 ====
-IncomingQoS2Entry *session_incoming_qos2_find(Session *s, std::uint16_t packet_id);
-IncomingQoS2Entry *session_incoming_qos2_add(Session *s, std::uint16_t packet_id, bool retain,
-                                             std::string_view topic,
-                                             std::span<const std::uint8_t> payload);
-int session_incoming_qos2_remove(Session *s, std::uint16_t packet_id);
-void session_incoming_qos2_clear(Session *s);
-
-// ==== 离线队列 ====
-int session_queue_push(Session *s, std::string_view topic, std::span<const std::uint8_t> payload,
-                       QoS qos, bool retain);
-QueuedMessage *session_queue_peek(Session *s);
-void session_queue_pop(Session *s);
-void session_queue_clear(Session *s);
-
+    int persistentCount() const;
+    void expireOffline(WallTimePoint now);
+};
 } // namespace edgemq

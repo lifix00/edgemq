@@ -15,6 +15,22 @@
 | `docs/` | [EMS 演示与服务联调](docs/ems.md) 和 [性能测试](docs/benchmarks.md) |
 | `build/` | 本地构建产物，Git 忽略此目录 |
 
+## 状态与所有权
+
+每个 `BrokerServer` 持有一个 `BrokerState`。配置、ACL、TLS 上下文、Poller 和快照写入线程按实例管理。信号处理仍属于整个进程。
+
+- `SessionManager` 管理会话创建、恢复、接管与过期。`Session` 维护待确认消息、离线队列和 Packet ID。
+- `SubscriptionManager` 用一个链表持有订阅，Trie 与会话只保留索引。修改订阅或回收资源需要路由写锁。
+- `PersistenceService` 在路由写锁下生成快照。后台线程只接收序列化后的字节，正常停机时同步确认最后一次写入。
+- 跨线程投递按路由锁、目标会话锁、工作线程收件箱锁的顺序加锁。QoS 0 的只读路由可以跳过会话锁。
+
+## 连接处理
+
+- `net/TcpConnection` 持有套接字，`TlsStream` 处理 TLS 握手和非阻塞读写重试。可单独构建 `tcp_transport`。
+- `broker/MqttConnection` 管理收发缓冲、背压和事件注册。`MqttContext` 保存认证身份、会话绑定、遗嘱与保活时间。只有完整处理的 MQTT 控制报文才刷新保活时间。
+- `BrokerWorker` 在所属线程操作套接字。跨线程投递先进入 `ConnectionInbox`，由接收方合并到发送缓冲。
+- `ConnectionManager` 维护在线连接和延迟回收队列。工作线程可在路由读锁下标记连接失效，实际摘链和释放需要写锁。切换锁后必须按通道 ID 重新查找连接。
+
 ## 构建与运行
 
 Broker 使用 C++20 实现。Linux 使用 epoll，macOS 使用 poll。

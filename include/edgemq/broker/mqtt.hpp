@@ -1,6 +1,5 @@
 #pragma once
 
-#include "edgemq/broker/connection.hpp"
 #include "edgemq/broker/session.hpp"
 #include "edgemq/clock.hpp"
 #include "edgemq/net/buffer.hpp"
@@ -13,6 +12,8 @@
 #include <string_view>
 
 namespace edgemq {
+struct BrokerState;
+class MqttConnection;
 
 // MQTT 控制报文类型，编号即固定头高 4 位。
 enum class PacketType : std::uint8_t {
@@ -76,25 +77,26 @@ struct PublishView {
     std::uint16_t packet_id{}; // qos > 0 时有效
 };
 
-// MQTT UTF-8 字符串校验：格式合法、不含 NUL/代理项/超长编码。
-[[nodiscard]] bool mqtt_utf8_valid(std::string_view text) noexcept;
+[[nodiscard]] bool readMqttString(std::span<const std::uint8_t> &body, std::string_view &out);
+// MQTT UTF-8 字符串校验，排除 NUL、代理项和超长编码。
+[[nodiscard]] bool validMqttUtf8(std::string_view text) noexcept;
 
-[[nodiscard]] std::optional<ConnectView> mqtt_decode_connect(std::span<const std::uint8_t> body);
-[[nodiscard]] std::optional<PublishView> mqtt_decode_publish(std::span<const std::uint8_t> body,
-                                                             std::uint8_t flags);
+[[nodiscard]] std::optional<ConnectView> decodeConnect(std::span<const std::uint8_t> body);
+[[nodiscard]] std::optional<PublishView> decodePublish(std::span<const std::uint8_t> body,
+                                                       std::uint8_t flags);
 
 // 编码并发送一条 PUBLISH；调用方负责 packet id 分配与 inflight 登记。
 // 返回 0 成功（已入发送缓冲），-1 失败
-int mqtt_send_publish(TcpConnection *c, const PublishView &message);
+int sendPublish(MqttConnection *connection, const PublishView &message);
 
 // 扫描所有会话，重发超时未确认的 QoS1/QoS2 消息并补发离线队列
-void mqtt_retransmit_all(edgemq::TimePoint now);
+void retryMessages(BrokerState &state, edgemq::TimePoint now);
 
 // 连接异常关闭时发布 Will 消息（正常 DISCONNECT 会先清除 Will）
-void mqtt_publish_will(TcpConnection *c);
+void publishWill(MqttConnection *connection);
 
-// 读锁下遇到需要写锁的报文时返回此值，保留该报文，待重新验证 Channel 后处理。
-inline constexpr int NeedsExclusive = 1;
-int mqtt_process(TcpConnection *c, bool shared = false);
-
+// 读锁下遇到需要写锁的报文时返回此值，保留该报文，待重新验证 WorkerChannel 后处理。
+enum class RoutingAccess { Shared, Exclusive };
+enum class DispatchResult { Complete, Close, NeedsWriteLock };
+DispatchResult processPackets(MqttConnection *, RoutingAccess);
 } // namespace edgemq

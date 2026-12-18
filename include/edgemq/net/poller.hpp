@@ -41,5 +41,5 @@ class Poller {
     std::vector<pollfd> pending_;
 #endif
 };
-Poller &reactor();
+
 } // namespace edgemq

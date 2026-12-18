@@ -1,9 +1,9 @@
 #include "edgemq/broker/server.hpp"
 #include "edgemq/broker/acl.hpp"
 #include "edgemq/broker/config.hpp"
-#include "edgemq/broker/connection.hpp"
 #include "edgemq/broker/metrics.hpp"
 #include "edgemq/broker/mqtt.hpp"
+#include "edgemq/broker/mqtt_connection.hpp"
 #include "edgemq/broker/persistence.hpp"
 #include "edgemq/broker/retained.hpp"
 #include "edgemq/broker/session.hpp"
@@ -25,46 +25,59 @@ constexpr int MAX_EVENTS = 64;
 namespace edgemq {
 
 static_assert(std::atomic<bool>::is_always_lock_free);
-static std::atomic<bool> g_shutdown{false};
-static std::atomic<bool> g_stats_requested{false};
+static std::atomic<bool> shutdownRequested{false};
+static std::atomic<bool> statsRequested{false};
 
-static void handle_shutdown_signal(int sig) {
+static void requestShutdown(int sig) {
     (void)sig;
-    g_shutdown = 1;
+    shutdownRequested = 1;
 }
 
-static void handle_stats_signal(int sig) {
+static void requestStats(int sig) {
     (void)sig;
-    g_stats_requested = 1;
+    statsRequested = 1;
+}
+
+BrokerServer::~BrokerServer() {
+    // On exceptional exit, peers may still post to any worker until all have joined.
+    stopWorkers();
+}
+
+void BrokerServer::stopWorkers() {
+    for (auto &worker : workers)
+        worker->stop();
 }
 
 // 停止 accept，发布所有在线连接的 Will，尽量 flush 已缓冲数据，再统一关闭
 bool BrokerServer::shutdown() {
     printf("shutting down...\n");
 
-    reactor().remove(listener.fd());
+    state.poller.remove(listener.fd());
     listener = edgemq::Socket(-1);
 
     // All worker threads have joined. Drain their last posts before sending Wills.
-    for (auto *c = connection_first(); c; c = connection_next(c))
-        if (c->channel.owner && !c->dead)
-            c->channel.owner->collect(*c, true);
+    for (auto *connection = state.connections.first(); connection;
+         connection = state.connections.next(connection))
+        if (connection->channel().owner && !connection->retired())
+            connection->channel().owner->collect(*connection, true);
 
-    // 是否真正发布由 mqtt_publish_will 判断：
+    // 是否真正发布由 publishWill 判断：
     // 只有 CONNECT 成功且 Will 尚未被正常 DISCONNECT 清除的连接才会发布。
-    for (TcpConnection *c = connection_first(); c; c = connection_next(c))
-        mqtt_publish_will(c);
+    for (MqttConnection *connection = state.connections.first(); connection;
+         connection = state.connections.next(connection))
+        publishWill(connection);
 
     const auto deadline = SteadyClock::now() + std::chrono::seconds(1);
     for (;;) {
         int pending = 0;
-        for (TcpConnection *c = connection_first(); c; c = connection_next(c)) {
-            if (c->dead)
+        for (MqttConnection *connection = state.connections.first(); connection;
+             connection = state.connections.next(connection)) {
+            if (connection->retired())
                 continue;
-            if (c->output.size()) {
-                if (c->flush() < 0)
+            if (connection->pendingOutput()) {
+                if (connection->flush() < 0)
                     continue;
-                if (c->output.size())
+                if (connection->pendingOutput())
                     pending = 1;
             }
         }
@@ -73,65 +86,58 @@ bool BrokerServer::shutdown() {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
-    for (TcpConnection *c = connection_first(); c; c = connection_next(c))
-        connection_mark_dead(c);
-    connection_reap_dead();
-    return persistence_shutdown();
+    for (MqttConnection *connection = state.connections.first(); connection;
+         connection = state.connections.next(connection))
+        state.connections.retire(connection);
+    state.connections.reclaimRetired();
+    return state.persistence.shutdown();
 }
 
 // 处理一个连接上的 Poller::Read：先读 socket，再解析已缓冲的 MQTT 报文
-static void finishRead(TcpConnection *c, ReadResult rr, int rc) {
-    if (rc < 0 || c->want_close) {
-        if (c->output.size() && !c->dead) {
-            // 批次末尾可能遇到背压。排空已接受的确认包后必须真正关闭。
-            c->want_close = true;
-            connection_update_events(c);
+static void finishRead(MqttConnection *connection, ReadResult readResult,
+                       DispatchResult dispatchResult) {
+    if (dispatchResult == DispatchResult::Close || connection->closing()) {
+        if (connection->pendingOutput() && !connection->retired()) {
+            connection->closeAfterFlush();
             return;
         }
-        goto close_conn;
+    } else if (readResult == ReadResult::Limit && !connection->input().space()) {
+        fprintf(stderr, "fd=%d read buffer limit reached, closing\n", connection->fd());
+    } else if (readResult != ReadResult::Eof && readResult != ReadResult::Error &&
+               (!connection->pendingOutput() || connection->flush() >= 0)) {
+        return;
     }
-    // 扩容到上限后仍然塞满，且协议层也消费不出完整报文：放弃
-    if (rr == ReadResult::Limit && !c->input.space()) {
-        fprintf(stderr, "fd=%d read buffer limit reached, closing\n", c->fd());
-        goto close_conn;
-    }
-    if (rr == ReadResult::Eof || rr == ReadResult::Error)
-        goto close_conn;
-    if (c->output.size() && c->flush() < 0)
-        goto close_conn;
-    return;
-
-close_conn:
-    printf("fd=%d connection closed\n", c->fd());
-    connection_mark_dead(c);
+    printf("fd=%d connection closed\n", connection->fd());
+    connection->broker().connections.retire(connection);
 }
 
-static void handleConnectionRead(TcpConnection *c, BrokerServer::RoutingRead *read) {
-    auto rr = c->receive();
-    int rc = mqtt_process(c, read != nullptr);
-    if (rc != NeedsExclusive) {
-        finishRead(c, rr, rc);
+static void handleConnectionRead(MqttConnection *connection, BrokerServer::RoutingRead *read) {
+    auto readResult = connection->receive();
+    auto dispatchResult =
+        processPackets(connection, read ? RoutingAccess::Shared : RoutingAccess::Exclusive);
+    if (dispatchResult != DispatchResult::NeedsWriteLock) {
+        finishRead(connection, readResult, dispatchResult);
         return;
     }
 
-    // No pointers survive the lock transition. A takeover may have retired
-    // this channel, or the kernel may already have reused its file descriptor.
-    const auto channel = c->channel;
+    // A takeover can free the connection as soon as we unlock. Only the
+    // worker and the routing mutex remain valid across the lock transition.
+    const auto channel = connection->channel();
     read->unlock();
     {
-        std::lock_guard write(brokerState().mutex);
+        std::lock_guard write(*read->mutex());
         if (auto *live = channel.owner->lookup(channel.id))
-            finishRead(live, rr, mqtt_process(live));
+            finishRead(live, readResult, processPackets(live, RoutingAccess::Exclusive));
     }
     read->lock();
 }
 
 void BrokerServer::acceptReady() {
     for (int accepted = 0; accepted < 64; ++accepted) {
-        struct sockaddr_in ca;
+        struct sockaddr_in clientAddress;
         edgemq::Socket client(-1);
         try {
-            client = listener.accept(&ca);
+            client = listener.accept(&clientAddress);
             if (client.fd() < 0)
                 break;
             client.setNonBlocking(true);
@@ -142,97 +148,100 @@ void BrokerServer::acceptReady() {
             break;
         }
         int client_fd = client.fd();
-        auto *c = connection_create(std::move(client));
-        if (!c)
+        auto *connection = state.connections.create(std::move(client));
+        if (!connection)
             continue;
-        metrics_connection_opened();
 
         char ip[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &ca.sin_addr, ip, sizeof(ip));
-        printf("Accepted %s:%d (fd=%d)\n", ip, ntohs(ca.sin_port), client_fd);
+        inet_ntop(AF_INET, &clientAddress.sin_addr, ip, sizeof(ip));
+        printf("Accepted %s:%d (fd=%d)\n", ip, ntohs(clientAddress.sin_port), client_fd);
 
         if (workers.empty())
-            connection_update_events(c);
+            connection->updateInterest();
         else
-            workers[nextWorker++ % workers.size()]->attach(*c);
+            workers[nextWorker++ % workers.size()]->attach(*connection);
     }
 }
 
 void BrokerServer::dispatchClient(const Poller::Event &event, RoutingRead *read) {
     // ---- 普通连接 ----
-    auto *c = static_cast<TcpConnection *>(event.data.ptr);
-    if (c->dead)
+    auto *connection = static_cast<MqttConnection *>(event.data.ptr);
+    if (connection->retired())
         return; // 已标记立即关闭，等本批事件处理完统一回收
 
     // 先读完可读数据，避免 DISCONNECT 和 EOF/HUP 同时到达时
     // 直接按异常断开处理，错误地发布 Will
-    if ((event.events & Poller::Read) && !c->want_close) {
-        handleConnectionRead(c, read);
+    if ((event.events & Poller::Read) && !connection->closing()) {
+        handleConnectionRead(connection, read);
         return;
     }
 
     if (event.events & (Poller::Error | Poller::Hangup)) {
-        printf("fd=%d error/hup, closing\n", c->fd());
-        connection_mark_dead(c);
+        printf("fd=%d error/hup, closing\n", connection->fd());
+        connection->broker().connections.retire(connection);
         return;
     }
 
-    if (event.events & Poller::Write) {
-        if (c->flush() < 0) {
-            connection_mark_dead(c);
+    // TLS shutdown may still need a readable socket to retry SSL_write.
+    if ((event.events & Poller::Write) ||
+        (connection->closing() && (event.events & Poller::Read))) {
+        if (connection->flush() < 0) {
+            connection->broker().connections.retire(connection);
             return;
         }
-        if (c->tls_read_wants_write) {
+        if (!connection->closing() && connection->retryReadOnWrite()) {
             // SSL_read 之前需要先写（如 KeyUpdate），写完后重试读
-            c->tls_read_wants_write = false;
-            handleConnectionRead(c, read);
+            handleConnectionRead(connection, read);
             return;
         }
-        if (c->want_close && !c->output.size()) {
-            printf("fd=%d connection closed (graceful)\n", c->fd());
-            connection_mark_dead(c);
+        if (connection->closing() && !connection->pendingOutput()) {
+            printf("fd=%d connection closed (graceful)\n", connection->fd());
+            connection->broker().connections.retire(connection);
         }
     }
 }
 
-int BrokerServer::run(int port, const char *state_path) {
-    StateScope scope(state);
+int BrokerServer::run(int port, const char *state_path, BrokerConfig config) {
+    state.config = config;
+    if (!state.acl.load(config.acl_file) ||
+        state.tls.configure(config.tls_cert, config.tls_key) < 0)
+        return 1;
+    TrafficScope scope(state.mainTraffic);
     int result = 0;
+    shutdownRequested = false;
+    statsRequested = false;
     signal(SIGPIPE, SIG_IGN); // 忽略 write 到关闭的 socket 触发的 SIGPIPE
-    signal(SIGTERM, handle_shutdown_signal);
-    signal(SIGINT, handle_shutdown_signal);
-    signal(SIGUSR1, handle_stats_signal);
+    signal(SIGTERM, requestShutdown);
+    signal(SIGINT, requestShutdown);
+    signal(SIGUSR1, requestStats);
 
-    session_store_init();
-    subscription_init();
-    retained_init();
     listener = edgemq::Socket::createTcp();
     listener.setReuseAddr(true);
     listener.setNonBlocking(true);
     listener.bind(port);
     listener.listen();
     int listen_fd = listener.fd();
-    if (!reactor().watch(listen_fd, this, Poller::Read)) {
+    if (!state.poller.watch(listen_fd, this, Poller::Read)) {
         perror("register listener");
         return 1;
     }
-    persistence_init(state_path);
+    state.persistence.open(state_path);
     printf("Broker listening on port %d (fd=%d, %s%s)\n", port, listen_fd,
-           connection_tls_enabled() ? "TLS" : "plaintext", acl_enabled() ? ", ACL" : "");
+           state.tls.get() ? "TLS" : "plaintext", state.acl.enabled() ? ", ACL" : "");
 
-    for (int i = 0; i < g_config.io_threads; ++i)
-        workers.push_back(std::make_unique<EventLoop>(state));
+    for (int i = 0; i < state.config.io_threads; ++i)
+        workers.push_back(std::make_unique<BrokerWorker>(state));
     Poller::Event events[MAX_EVENTS];
     const auto start = SteadyClock::now();
     Timer keepalive(start);
     Timer retry(start);
     Timer stats(start);
     Timer expiry(start);
-    while (!g_shutdown) {
+    while (!shutdownRequested) {
         // 有未落盘修改时缩短超时，让合并窗口尽快生效；否则 200ms
         // 用于驱动 QoS1 超时重传。
-        int timeout_ms = !workers.empty() || persistence_is_dirty() ? 50 : 200;
-        int n = reactor().wait(events, MAX_EVENTS, timeout_ms);
+        int timeout_ms = !workers.empty() || state.persistence.dirty() ? 50 : 200;
+        int n = state.poller.wait(events, MAX_EVENTS, timeout_ms);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
@@ -256,40 +265,38 @@ int BrokerServer::run(int port, const char *state_path) {
         // 先检查 Keep Alive 超时，再统一回收 dead 连接（含 Will 发布）
         const auto now = SteadyClock::now();
         if (keepalive.due(now, std::chrono::milliseconds(50)))
-            connection_check_keepalive(now);
-        connection_reap_dead();
+            state.connections.expireIdleClients(now);
+        state.connections.reclaimRetired();
 
         // 每秒扫描一次离线持久会话；用 wall clock 判断跨重启的过期时间
         if (expiry.due(now, std::chrono::seconds(1))) {
-            session_expire_offline(session_wall_now());
+            state.sessions.expireOffline(wallNow());
         }
 
-        if (g_stats_requested.exchange(false)) {
-            metrics_dump();
+        if (statsRequested.exchange(false)) {
+            dumpMetrics(state);
         }
-        if (g_config.stats_interval > std::chrono::milliseconds::zero() &&
-            stats.due(now, g_config.stats_interval)) {
-            metrics_dump();
+        if (state.config.stats_interval > std::chrono::milliseconds::zero() &&
+            stats.due(now, state.config.stats_interval)) {
+            dumpMetrics(state);
         }
 
         if (retry.due(now, std::chrono::milliseconds(200))) {
-            mqtt_retransmit_all(now);
+            retryMessages(state, now);
         }
 
         // 合并本轮的 retained/session 修改，把快照交给后台 writer。
-        persistence_tick(now);
+        state.persistence.tick(now);
     }
 
-    for (auto &worker : workers)
-        worker->stop();
+    stopWorkers();
     state.draining = true;
     if (!shutdown())
         result = 1;
     workers.clear();
-    session_clear_all();
-    retained_clear_all();
-    connection_tls_cleanup();
-    acl_cleanup();
+    state.sessions.clear();
+    state.retained.clear();
+
     printf("broker stopped\n");
     return result;
 }

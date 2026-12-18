@@ -1,8 +1,8 @@
 #include "edgemq/broker/acl.hpp"
 #include "edgemq/broker/config.hpp"
-#include "edgemq/broker/connection.hpp"
 #include "edgemq/broker/metrics.hpp"
 #include "edgemq/broker/mqtt.hpp"
+#include "edgemq/broker/mqtt_connection.hpp"
 #include "edgemq/broker/persistence.hpp"
 #include "edgemq/broker/retained.hpp"
 #include "edgemq/broker/server.hpp"
@@ -25,22 +25,17 @@ namespace {
 class BrokerTest : public ::testing::Test {
   protected:
     BrokerState state;
-    StateScope scope{state};
-    void SetUp() override {
-        config_defaults();
-        session_store_init();
-        subscription_init();
-        retained_init();
-    }
+    TrafficScope scope{state.mainTraffic};
+    void SetUp() override {}
 
     void TearDown() override {
         if (hasFile) {
-            persistence_shutdown();
-            persistence_init(nullptr);
+            state.persistence.shutdown();
+            state.persistence.open(nullptr);
             unlink(path);
         }
-        session_clear_all();
-        retained_clear_all();
+        state.sessions.clear();
+        state.retained.clear();
     }
 
     char path[64] = "broker-state-XXXXXX";
@@ -48,23 +43,25 @@ class BrokerTest : public ::testing::Test {
 };
 
 struct Client {
+    BrokerState &state;
+    explicit Client(BrokerState &owner) : state(owner) {}
     Socket peer{-1};
-    TcpConnection *conn{};
+    MqttConnection *conn{};
     void openSocket(int type) {
         int pair[2];
         ASSERT_TRUE(socketpair(AF_UNIX, type, 0, pair) == 0);
         peer = Socket(pair[0]);
         Socket server(pair[1]);
         server.setNonBlocking(true);
-        conn = connection_create(std::move(server));
+        conn = state.connections.create(std::move(server));
         ASSERT_TRUE(conn);
-        metrics_connection_opened();
-        connection_update_events(conn);
+
+        conn->updateInterest();
     }
     void connect(uint8_t id) {
         ASSERT_NO_FATAL_FAILURE(openSocket(SOCK_STREAM));
         ASSERT_NO_FATAL_FAILURE(send({0x10, 13, 0, 4, 'M'}));
-        ASSERT_TRUE(conn->input.size() == 5);
+        ASSERT_TRUE(conn->input().size() == 5);
         ASSERT_NO_FATAL_FAILURE(send({'Q', 'T', 'T', 4, 2, 0, 60, 0, 1, id}));
         ASSERT_NO_FATAL_FAILURE(expect({0x20, 2, 0, 0}));
     }
@@ -72,7 +69,7 @@ struct Client {
         ASSERT_TRUE(write(peer.fd(), data.begin(), data.size()) ==
                     static_cast<ssize_t>(data.size()));
         Poller::Event events[4];
-        int n = reactor().wait(events, 4, 500);
+        int n = state.poller.wait(events, 4, 500);
         bool readable = false;
         for (int i = 0; i < n; ++i)
             if (events[i].data.ptr == conn && (events[i].events & Poller::Read))
@@ -80,7 +77,7 @@ struct Client {
         ASSERT_TRUE(readable);
         for (int i = 0; i < n; ++i)
             BrokerServer::dispatchClient(events[i]);
-        ASSERT_TRUE(!conn->dead);
+        ASSERT_TRUE(!conn->retired());
     }
     void expect(std::initializer_list<uint8_t> bytes) {
         ASSERT_TRUE(conn->flush() >= 0);
@@ -93,21 +90,21 @@ struct Client {
         }
     }
     ~Client() {
-        connection_mark_dead(conn);
-        connection_reap_dead();
+        state.connections.retire(conn);
+        state.connections.reclaimRetired();
     }
 };
 
 TEST_F(BrokerTest, FlushesOneOrderedBatchPerSubscriberEvenWithIncompleteTail) {
-    Client pub, subs[2];
+    Client pub(state), subs[2]{Client(state), Client(state)};
     ASSERT_NO_FATAL_FAILURE(pub.connect('p'));
     // Datagram sockets preserve write boundaries at the receiving end.
     for (int i = 0; i < 2; ++i) {
         ASSERT_NO_FATAL_FAILURE(subs[i].openSocket(SOCK_DGRAM));
-        auto *session = session_create(i ? "a" : "b", 1, 0);
+        auto *session = state.sessions.create(i ? "a" : "b", 1, 0);
         ASSERT_NE(session, nullptr);
-        session_attach(session, subs[i].conn);
-        ASSERT_GE(subscription_add(session, "t", QoS::AtMostOnce), 0);
+        session->attach(*subs[i].conn);
+        ASSERT_GE(state.subscriptions.add(session, "t", QoS::AtMostOnce), 0);
     }
     ASSERT_NO_FATAL_FAILURE(pub.send({0x30, 4, 0, 1, 't', 'x', 0x30, 4, 0, 1, 't', 'y', 0x30}));
     const std::array<uint8_t, 12> expected{0x30, 4, 0, 1, 't', 'x', 0x30, 4, 0, 1, 't', 'y'};
@@ -125,11 +122,11 @@ TEST_F(BrokerTest, FlushesOneOrderedBatchPerSubscriberEvenWithIncompleteTail) {
 }
 
 TEST_F(BrokerTest, BatchesOrderedAcknowledgementsAndFlushesBeforeIncompleteTail) {
-    Client pub;
+    Client pub(state);
     ASSERT_NO_FATAL_FAILURE(pub.openSocket(SOCK_DGRAM));
-    auto *session = session_create("publisher", 1, 0);
+    auto *session = state.sessions.create("publisher", 1, 0);
     ASSERT_NE(session, nullptr);
-    session_attach(session, pub.conn);
+    session->attach(*pub.conn);
     ASSERT_NO_FATAL_FAILURE(pub.send({0x32, 5,    0, 1, 't', 0,   7, 0x32, 5,    0, 1, 't', 1,
                                       2,    0x34, 5, 0, 1,   't', 0, 9,    0x62, 2, 0, 9,   0x32}));
     const std::array<uint8_t, 16> expected{0x40, 2, 0, 7, 0x40, 2, 1, 2,
@@ -143,50 +140,51 @@ TEST_F(BrokerTest, BatchesOrderedAcknowledgementsAndFlushesBeforeIncompleteTail)
 }
 
 TEST_F(BrokerTest, MakesRoomForPubackWhenPublishingToSelf) {
-    Client client;
+    Client client(state);
     ASSERT_NO_FATAL_FAILURE(client.connect('s'));
     ASSERT_NO_FATAL_FAILURE(client.send({0x82, 6, 0, 1, 0, 1, 't', 0}));
     ASSERT_NO_FATAL_FAILURE(client.expect({0x90, 3, 0, 1, 0}));
     // A six-byte delivery and four-byte PUBACK fit individually, not together.
-    g_config.max_write_buffer = 8;
+    state.config.max_write_buffer = 8;
     ASSERT_NO_FATAL_FAILURE(client.send({0x32, 6, 0, 1, 't', 0, 5, 'x'}));
     ASSERT_NO_FATAL_FAILURE(client.expect({0x30, 4, 0, 1, 't', 'x', 0x40, 2, 0, 5}));
 }
 
 TEST_F(BrokerTest, RetriesOutstandingMessagesInSendOrderAfterAnAckAndIdWrap) {
-    Client sub;
+    Client sub(state);
     ASSERT_NO_FATAL_FAILURE(sub.connect('s'));
-    auto *session = sub.conn->session;
-    session->next_packet_id = 65534;
+    auto *session = sub.conn->protocol().session();
+    session->restorePacketId(65534);
     for (uint16_t id : {65534, 65535, 1}) {
-        ASSERT_EQ(session_alloc_packet_id(session), id);
-        ASSERT_TRUE(session_inflight_add(session, id, QoS::AtLeastOnce, false, "t", {}));
+        ASSERT_EQ(session->allocatePacketId(), id);
+        ASSERT_TRUE(session->addInflight(id, QoS::AtLeastOnce, false, "t", {}));
         if (id == 65535)
-            ASSERT_TRUE(session_inflight_remove(session, 65534));
+            ASSERT_TRUE(session->removeInflight(65534));
     }
-    mqtt_retransmit_all(SteadyClock::now() + g_config.qos_retry + std::chrono::milliseconds(1));
+    retryMessages(state,
+                  SteadyClock::now() + state.config.qos_retry + std::chrono::milliseconds(1));
     ASSERT_NO_FATAL_FAILURE(sub.expect({0x3a, 5, 0, 1, 't', 255, 255, 0x3a, 5, 0, 1, 't', 0, 1}));
 }
 
 TEST_F(BrokerTest, PendingPacketLimitsAreIndependentAndSlotsCanBeReused) {
-    auto *s = session_create("pending", 1, 0);
+    auto *s = state.sessions.create("pending", 1, 0);
     ASSERT_NE(s, nullptr);
     for (int id = 1; id <= static_cast<int>(MaxInflight); ++id)
-        ASSERT_TRUE(session_inflight_add(s, id, QoS::AtLeastOnce, false, "a", {}));
+        ASSERT_TRUE(s->addInflight(id, QoS::AtLeastOnce, false, "a", {}));
     for (int id = 1; id <= static_cast<int>(MaxIncomingQoS2); ++id)
-        ASSERT_TRUE(session_incoming_qos2_add(s, id, false, "b", {}));
-    EXPECT_EQ(session_alloc_packet_id(s), 0);
-    EXPECT_FALSE(session_incoming_qos2_add(s, 5000, false, "b", {}));
-    ASSERT_TRUE(session_inflight_remove(s, 4));
-    ASSERT_TRUE(session_incoming_qos2_remove(s, 3));
-    EXPECT_EQ(session_alloc_packet_id(s), 4);
-    EXPECT_TRUE(session_incoming_qos2_add(s, 5000, false, "b", {}));
-    EXPECT_TRUE(session_inflight_find(s, 3));
-    EXPECT_TRUE(session_incoming_qos2_find(s, 4));
+        ASSERT_TRUE(s->addIncoming(id, false, "b", {}));
+    EXPECT_EQ(s->allocatePacketId(), 0);
+    EXPECT_FALSE(s->addIncoming(5000, false, "b", {}));
+    ASSERT_TRUE(s->removeInflight(4));
+    ASSERT_TRUE(s->removeIncoming(3));
+    EXPECT_EQ(s->allocatePacketId(), 4);
+    EXPECT_TRUE(s->addIncoming(5000, false, "b", {}));
+    EXPECT_TRUE(s->findInflight(3));
+    EXPECT_TRUE(s->findIncoming(4));
 }
 
 TEST_F(BrokerTest, DrainsPubackBeforeClosingAfterBackpressure) {
-    Client pub;
+    Client pub(state);
     ASSERT_NO_FATAL_FAILURE(pub.connect('p'));
     std::array<uint8_t, 4096> pad{};
     size_t pending = 0;
@@ -207,9 +205,9 @@ TEST_F(BrokerTest, DrainsPubackBeforeClosingAfterBackpressure) {
         pending -= n;
     }
     Poller::Event event;
-    ASSERT_EQ(reactor().wait(&event, 1, 500), 1);
+    ASSERT_EQ(state.poller.wait(&event, 1, 500), 1);
     BrokerServer::dispatchClient(event);
-    ASSERT_TRUE(pub.conn->dead);
+    ASSERT_TRUE(pub.conn->retired());
     ASSERT_EQ(recv(pub.peer.fd(), pad.data(), pad.size(), MSG_DONTWAIT), 4);
     EXPECT_EQ(pad[0], 0x40);
     EXPECT_EQ(pad[3], 9);
@@ -221,35 +219,35 @@ TEST_F(BrokerTest, OnlyPersistentSessionChangesRequestSnapshots) {
     close(fd);
     unlink(path);
     hasFile = true;
-    persistence_init(path);
-    auto *clean = session_create("clean", 1, 0);
+    state.persistence.open(path);
+    auto *clean = state.sessions.create("clean", 1, 0);
     ASSERT_TRUE(clean);
-    ASSERT_EQ(subscription_add(clean, "s", QoS::AtLeastOnce), 0);
-    ASSERT_TRUE(session_inflight_add(clean, 2, QoS::AtLeastOnce, false, "s", {}));
-    session_destroy(clean);
-    EXPECT_FALSE(persistence_is_dirty());
+    ASSERT_EQ(state.subscriptions.add(clean, "s", QoS::AtLeastOnce), 0);
+    ASSERT_TRUE(clean->addInflight(2, QoS::AtLeastOnce, false, "s", {}));
+    state.sessions.remove(clean);
+    EXPECT_FALSE(state.persistence.dirty());
 
-    auto *durable = session_create("durable", 0, 0);
+    auto *durable = state.sessions.create("durable", 0, 0);
     ASSERT_TRUE(durable);
-    EXPECT_TRUE(persistence_is_dirty());
-    persistence_tick(SteadyClock::now() + std::chrono::seconds(1));
-    ASSERT_FALSE(persistence_is_dirty());
-    session_mark_offline(durable);
-    EXPECT_TRUE(persistence_is_dirty());
+    EXPECT_TRUE(state.persistence.dirty());
+    state.persistence.tick(SteadyClock::now() + std::chrono::seconds(1));
+    ASSERT_FALSE(state.persistence.dirty());
+    durable->markOffline();
+    EXPECT_TRUE(state.persistence.dirty());
 }
 
 TEST_F(BrokerTest, RejectedPublishLeavesNoPartialPacketOnWire) {
-    Client sub;
+    Client sub(state);
     ASSERT_NO_FATAL_FAILURE(sub.connect('s'));
-    g_config.max_write_buffer = 4096;
+    state.config.max_write_buffer = 4096;
     const std::vector<uint8_t> large(4097, 'x');
-    EXPECT_LT(mqtt_send_publish(sub.conn, {"a", large, QoS::AtMostOnce, false, false, 0}), 0);
-    ASSERT_EQ(mqtt_send_publish(sub.conn, {"b", {}, QoS::AtMostOnce, false, false, 0}), 0);
+    EXPECT_LT(sendPublish(sub.conn, {"a", large, QoS::AtMostOnce, false, false, 0}), 0);
+    ASSERT_EQ(sendPublish(sub.conn, {"b", {}, QoS::AtMostOnce, false, false, 0}), 0);
     ASSERT_NO_FATAL_FAILURE(sub.expect({0x30, 3, 0, 1, 'b'}));
 }
 
 TEST_F(BrokerTest, RoutesWildcardQoS1AndQoS2AfterFragmentedConnect) {
-    Client sub, pub;
+    Client sub(state), pub(state);
     ASSERT_NO_FATAL_FAILURE(sub.connect('s'));
     ASSERT_NO_FATAL_FAILURE(pub.connect('p'));
     ASSERT_NO_FATAL_FAILURE(sub.send({0x82, 8, 0, 1, 0, 3, 'a', '/', '+', 0}));
@@ -270,46 +268,46 @@ TEST_F(BrokerTest, RestoresRetainedQueueAndQoS2State) {
     hasFile = true;
     close(fd);
     unlink(path);
-    persistence_init(path);
-    g_config.max_retained = 1;
+    state.persistence.open(path);
+    state.config.max_retained = 1;
     uint8_t data[] = {0, 42};
-    ASSERT_TRUE(retained_store("a", std::span<const uint8_t>{data, 1}, QoS::AtMostOnce) == 0);
-    persistence_tick(TimePoint{std::chrono::milliseconds{100}});
-    ASSERT_TRUE(retained_store("a", std::span<const uint8_t>{data, 2}, QoS::AtLeastOnce) == 0);
-    ASSERT_TRUE(retained_count() == 1);
-    auto *session = session_create("sensor", 0, 60);
+    ASSERT_TRUE(state.retained.store("a", std::span<const uint8_t>{data, 1}, QoS::AtMostOnce) == 0);
+    state.persistence.tick(TimePoint{std::chrono::milliseconds{100}});
+    ASSERT_TRUE(state.retained.store("a", std::span<const uint8_t>{data, 2}, QoS::AtLeastOnce) ==
+                0);
+    ASSERT_TRUE(state.retained.count() == 1);
+    auto *session = state.sessions.create("sensor", 0, 60);
     ASSERT_TRUE(session);
-    ASSERT_TRUE(session_queue_push(session, "a", std::span<const uint8_t>{data, 2},
-                                   QoS::AtLeastOnce, false) == 0);
-    ASSERT_TRUE(session_inflight_add(session, 11, QoS::ExactlyOnce, false, "a",
-                                     std::span<const uint8_t>{data, 2}));
+    ASSERT_TRUE(session->enqueue("a", std::span<const uint8_t>{data, 2}, QoS::AtLeastOnce, false) ==
+                0);
     ASSERT_TRUE(
-        session_incoming_qos2_add(session, 12, false, "a", std::span<const uint8_t>{data, 2}));
-    persistence_tick(TimePoint{std::chrono::milliseconds{200}});
-    persistence_shutdown();
-    retained_clear_all();
-    session_clear_all();
-    persistence_init(path);
-    session = session_find("sensor");
-    ASSERT_TRUE(session && session->offline_queue.size() == 1);
-    ASSERT_TRUE(session_queue_peek(session)->payload[1] == 42);
-    ASSERT_TRUE(session_inflight_find(session, 11));
-    ASSERT_TRUE(session_incoming_qos2_find(session, 12));
-    ASSERT_TRUE(retained_count() == 1);
-    const auto &m = retained_messages().front();
+        session->addInflight(11, QoS::ExactlyOnce, false, "a", std::span<const uint8_t>{data, 2}));
+    ASSERT_TRUE(session->addIncoming(12, false, "a", std::span<const uint8_t>{data, 2}));
+    state.persistence.tick(TimePoint{std::chrono::milliseconds{200}});
+    state.persistence.shutdown();
+    state.retained.clear();
+    state.sessions.clear();
+    state.persistence.open(path);
+    session = state.sessions.find("sensor");
+    ASSERT_TRUE(session && session->queuedMessages().size() == 1);
+    ASSERT_TRUE(session->frontQueued()->payload[1] == 42);
+    ASSERT_TRUE(session->findInflight(11));
+    ASSERT_TRUE(session->findIncoming(12));
+    ASSERT_TRUE(state.retained.count() == 1);
+    const auto &m = state.retained.messages().front();
     ASSERT_TRUE(m.topic == "a" && m.payload.size() == 2 && m.payload[1] == 42 &&
                 m.qos == QoS::AtLeastOnce);
 }
 
 TEST_F(BrokerTest, ReplacingRetainedAtCapacityKeepsOtherTopics) {
-    g_config.max_retained = 2;
+    state.config.max_retained = 2;
     const uint8_t value = 42;
-    ASSERT_EQ(retained_store("a", std::span<const uint8_t>{&value, 1}, QoS::AtMostOnce), 0);
-    ASSERT_EQ(retained_store("b", std::span<const uint8_t>{&value, 1}, QoS::AtMostOnce), 0);
-    ASSERT_EQ(retained_store("b", std::span<const uint8_t>{&value, 1}, QoS::AtLeastOnce), 0);
-    ASSERT_EQ(retained_count(), 2);
-    EXPECT_EQ(retained_messages().front().topic, "a");
-    EXPECT_EQ(retained_messages().back().qos, QoS::AtLeastOnce);
+    ASSERT_EQ(state.retained.store("a", std::span<const uint8_t>{&value, 1}, QoS::AtMostOnce), 0);
+    ASSERT_EQ(state.retained.store("b", std::span<const uint8_t>{&value, 1}, QoS::AtMostOnce), 0);
+    ASSERT_EQ(state.retained.store("b", std::span<const uint8_t>{&value, 1}, QoS::AtLeastOnce), 0);
+    ASSERT_EQ(state.retained.count(), 2);
+    EXPECT_EQ(state.retained.messages().front().topic, "a");
+    EXPECT_EQ(state.retained.messages().back().qos, QoS::AtLeastOnce);
 }
 } // namespace
 
@@ -390,42 +388,42 @@ std::vector<uint8_t> makePublish(std::string_view topic, std::span<const uint8_t
 } // namespace
 
 TEST(MqttUtf8Test, ValidatesWellFormedStringsAndRejectsNul) {
-    EXPECT_TRUE(mqtt_utf8_valid(""));
-    EXPECT_TRUE(mqtt_utf8_valid("audit-client"));
-    EXPECT_TRUE(mqtt_utf8_valid("sensors/\xE6\xB8\xA9\xE5\xBA\xA6"));
-    EXPECT_TRUE(mqtt_utf8_valid("\xF0\x9F\x98\x80")); // U+1F600
-    EXPECT_FALSE(mqtt_utf8_valid(std::string_view("a\0b", 3)));
-    EXPECT_FALSE(mqtt_utf8_valid(std::string_view("\0", 1)));
-    EXPECT_FALSE(mqtt_utf8_valid("\xFF"));
-    EXPECT_FALSE(mqtt_utf8_valid("\xC0\x80")); // overlong NUL
-    EXPECT_FALSE(mqtt_utf8_valid("\xC2")); // truncated
-    EXPECT_FALSE(mqtt_utf8_valid("\xE0\x80\x80")); // overlong
-    EXPECT_FALSE(mqtt_utf8_valid("\xED\xA0\x80")); // UTF-16 surrogate
-    EXPECT_FALSE(mqtt_utf8_valid("\xF4\x90\x80\x80")); // > U+10FFFF
+    EXPECT_TRUE(validMqttUtf8(""));
+    EXPECT_TRUE(validMqttUtf8("audit-client"));
+    EXPECT_TRUE(validMqttUtf8("sensors/\xE6\xB8\xA9\xE5\xBA\xA6"));
+    EXPECT_TRUE(validMqttUtf8("\xF0\x9F\x98\x80")); // U+1F600
+    EXPECT_FALSE(validMqttUtf8(std::string_view("a\0b", 3)));
+    EXPECT_FALSE(validMqttUtf8(std::string_view("\0", 1)));
+    EXPECT_FALSE(validMqttUtf8("\xFF"));
+    EXPECT_FALSE(validMqttUtf8("\xC0\x80")); // overlong NUL
+    EXPECT_FALSE(validMqttUtf8("\xC2")); // truncated
+    EXPECT_FALSE(validMqttUtf8("\xE0\x80\x80")); // overlong
+    EXPECT_FALSE(validMqttUtf8("\xED\xA0\x80")); // UTF-16 surrogate
+    EXPECT_FALSE(validMqttUtf8("\xF4\x90\x80\x80")); // > U+10FFFF
 }
 
 TEST(MqttProtocolTest, DecodeConnectRejectsInvalidStringsAndTrailingData) {
-    EXPECT_TRUE(mqtt_decode_connect(makeConnect("valid")));
-    EXPECT_FALSE(mqtt_decode_connect(makeConnect(std::string_view("bad\0id", 6))));
-    EXPECT_FALSE(mqtt_decode_connect(makeConnect("\xED\xA0\x80")));
-    EXPECT_TRUE(mqtt_decode_connect(makeConnect("valid", std::string_view("", 0))));
-    EXPECT_FALSE(mqtt_decode_connect(makeConnect("valid", std::string_view("\0", 1))));
+    EXPECT_TRUE(decodeConnect(makeConnect("valid")));
+    EXPECT_FALSE(decodeConnect(makeConnect(std::string_view("bad\0id", 6))));
+    EXPECT_FALSE(decodeConnect(makeConnect("\xED\xA0\x80")));
+    EXPECT_TRUE(decodeConnect(makeConnect("valid", std::string_view("", 0))));
+    EXPECT_FALSE(decodeConnect(makeConnect("valid", std::string_view("\0", 1))));
 }
 
 TEST(MqttProtocolTest, DecodePublishValidatesTopicButAllowsBinaryPayload) {
     const std::string_view topic = "a/b";
     const uint8_t payload[]{0x00, 0xff, 0xc0};
     const auto packet = makePublish(topic, payload);
-    const auto valid = mqtt_decode_publish(packet, 0);
+    const auto valid = decodePublish(packet, 0);
     ASSERT_TRUE(valid);
     EXPECT_EQ(valid->topic, topic);
     EXPECT_EQ(valid->payload.size(), sizeof(payload));
 
-    EXPECT_FALSE(mqtt_decode_publish(makePublish(std::string_view("a\0b", 3)), 0));
-    EXPECT_FALSE(mqtt_decode_publish(makePublish("\xC0\x80"), 0));
-    EXPECT_FALSE(mqtt_decode_publish(makePublish("a/#"), 0));
-    EXPECT_FALSE(mqtt_decode_publish(makePublish("a/+"), 0));
-    EXPECT_FALSE(mqtt_decode_publish(makePublish(""), 0));
+    EXPECT_FALSE(decodePublish(makePublish(std::string_view("a\0b", 3)), 0));
+    EXPECT_FALSE(decodePublish(makePublish("\xC0\x80"), 0));
+    EXPECT_FALSE(decodePublish(makePublish("a/#"), 0));
+    EXPECT_FALSE(decodePublish(makePublish("a/+"), 0));
+    EXPECT_FALSE(decodePublish(makePublish(""), 0));
 }
 
 namespace {
@@ -437,12 +435,13 @@ bool aclAllows(const char *rule, std::string_view value, bool subscribe) {
     const std::string content = std::string("user alice\ntopic readwrite ") + rule + "\n";
     const ssize_t written = write(fd, content.data(), content.size());
     close(fd);
+    AccessControl acl;
     bool allowed = false;
-    if (written == static_cast<ssize_t>(content.size()) && acl_init(path) == 0) {
-        allowed = subscribe ? acl_check_subscribe("alice", value) == 1
-                            : acl_check_publish("alice", value) == 1;
+    if (written == static_cast<ssize_t>(content.size()) && acl.load(path)) {
+        allowed =
+            subscribe ? acl.canSubscribe("alice", value) == 1 : acl.canPublish("alice", value) == 1;
     }
-    acl_cleanup();
+
     unlink(path);
     return allowed;
 }
@@ -473,24 +472,42 @@ TEST(AclTest, PublishRuleAlsoDistinguishesTrailingEmptyLevels) {
 }
 
 TEST(TopicMatchTest, DistinguishesLevelsIncludingTrailingEmpty) {
-    EXPECT_TRUE(topic_matches("a/", "a/"));
-    EXPECT_FALSE(topic_matches("a/", "a"));
-    EXPECT_FALSE(topic_matches("a", "a/"));
-    EXPECT_TRUE(topic_matches("a/+", "a/"));
-    EXPECT_FALSE(topic_matches("a/+", "a"));
-    EXPECT_TRUE(topic_matches("a/#", "a"));
-    EXPECT_TRUE(topic_matches("a/#", "a//"));
-    EXPECT_TRUE(topic_matches("sport/+/score", "sport//score"));
-    EXPECT_TRUE(topic_matches("+/+", "/b"));
-    EXPECT_TRUE(topic_matches("+/+", "a/"));
-    EXPECT_FALSE(topic_matches("a//b", "a/b"));
-    EXPECT_TRUE(topic_matches("a//b", "a//b"));
+    EXPECT_TRUE(topicMatches("a/", "a/"));
+    EXPECT_FALSE(topicMatches("a/", "a"));
+    EXPECT_FALSE(topicMatches("a", "a/"));
+    EXPECT_TRUE(topicMatches("a/+", "a/"));
+    EXPECT_FALSE(topicMatches("a/+", "a"));
+    EXPECT_TRUE(topicMatches("a/#", "a"));
+    EXPECT_TRUE(topicMatches("a/#", "a//"));
+    EXPECT_TRUE(topicMatches("sport/+/score", "sport//score"));
+    EXPECT_TRUE(topicMatches("+/+", "/b"));
+    EXPECT_TRUE(topicMatches("+/+", "a/"));
+    EXPECT_FALSE(topicMatches("a//b", "a/b"));
+    EXPECT_TRUE(topicMatches("a//b", "a//b"));
 }
 
 TEST(PersistenceTest, ShutdownReportsFinalWriteFailure) {
     BrokerState state;
-    StateScope scope{state};
-    persistence_init("/nonexistent-edgemq-dir/state.bin");
-    EXPECT_FALSE(persistence_shutdown());
-    persistence_init(nullptr);
+    TrafficScope scope{state.mainTraffic};
+    state.persistence.open("/nonexistent-edgemq-dir/state.bin");
+    EXPECT_FALSE(state.persistence.shutdown());
+    state.persistence.open(nullptr);
+}
+
+TEST_F(BrokerTest, KeepAliveUsesCompletePacketsAndExactHalfSeconds) {
+    using namespace std::chrono_literals;
+    Client client(state);
+    ASSERT_NO_FATAL_FAILURE(client.connect('k'));
+    auto &protocol = client.conn->protocol();
+    protocol.keepAliveSeconds = 1;
+    const auto connectedAt = protocol.lastPacketTime();
+    ASSERT_NO_FATAL_FAILURE(client.send({0xc0}));
+    EXPECT_EQ(protocol.lastPacketTime(), connectedAt);
+    EXPECT_FALSE(protocol.keepAliveExpired(connectedAt + 1499ms));
+    EXPECT_TRUE(protocol.keepAliveExpired(connectedAt + 1500ms));
+    ASSERT_NO_FATAL_FAILURE(client.send({0}));
+    ASSERT_NO_FATAL_FAILURE(client.expect({0xd0, 0}));
+    EXPECT_GE(protocol.lastPacketTime(), connectedAt);
+    protocol.keepAliveSeconds = 0;
+    EXPECT_FALSE(protocol.keepAliveExpired(connectedAt + 24h));
 }

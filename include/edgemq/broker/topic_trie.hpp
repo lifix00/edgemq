@@ -1,12 +1,13 @@
 #pragma once
 #include <string>
+#include <string_view>
 
 #include <stddef.h>
 
 namespace edgemq {
 
 // trie 只负责树结构和遍历。
-// 订阅者链表（subscribers / subscription.node / node_next）由 subscription.cpp 维护；
+// 订阅者链表（subscribers / subscription.node / nextInTopic）由 subscription.cpp 维护；
 // 这里只保存链表头，不关心 Subscription 的内部字段。
 struct Subscription;
 
@@ -44,12 +45,12 @@ class TopicTrie {
     TopicTrie() = default;
     TopicTrie(const TopicTrie &) = delete;
     TopicTrie &operator=(const TopicTrie &) = delete;
-    ~TopicTrie() { topic_trie_init(); }
-    void topic_trie_init(void);
-    void topic_trie_prune(TopicNode *node);
-    TopicNode *topic_trie_find(const char *filter);
-    TopicNode *topic_trie_find_or_create(const char *filter);
-    int topic_trie_match(const char *topic, size_t topic_len, TopicMatchCallback cb, void *ctx);
+    ~TopicTrie() { clear(); }
+    void clear(void);
+    void prune(TopicNode *node);
+    TopicNode *find(std::string_view filter);
+    TopicNode *findOrCreate(std::string_view filter);
+    int match(const char *topic, size_t topic_len, TopicMatchCallback cb, void *ctx);
 };
 
 } // namespace edgemq

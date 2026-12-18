@@ -1,6 +1,6 @@
 #include "edgemq/broker/acl.hpp"
 #include "edgemq/broker/config.hpp"
-#include "edgemq/broker/connection.hpp"
+#include "edgemq/broker/mqtt_connection.hpp"
 #include "edgemq/broker/server.hpp"
 #include <cerrno>
 #include <chrono>
@@ -53,7 +53,7 @@ static void print_usage(const char *prog) {
 int main(int argc, char *argv[]) try {
     int port = ListenPort;
     const char *state_path = "mqtt-broker.state";
-    config_defaults();
+    BrokerConfig config;
 
     for (int i = 1; i < argc; i++) {
         long v;
@@ -68,11 +68,11 @@ int main(int argc, char *argv[]) try {
                 return 1;
             }
         } else if (strcmp(argv[i], "--trace-packets") == 0) {
-            g_config.trace_packets = true;
+            config.trace_packets = true;
         } else if (strcmp(argv[i], "--io-threads") == 0) {
             if (i + 1 >= argc || parse_long_option("--io-threads", argv[++i], 0, 32, &v) < 0)
                 return 1;
-            g_config.io_threads = static_cast<int>(v);
+            config.io_threads = static_cast<int>(v);
         } else if (strcmp(argv[i], "--state-file") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "--state-file requires a value\n");
@@ -82,109 +82,104 @@ int main(int argc, char *argv[]) try {
         } else if (strcmp(argv[i], "--max-sessions") == 0) {
             if (i + 1 >= argc || parse_long_option("--max-sessions", argv[++i], 0, 1000000, &v) < 0)
                 return 1;
-            g_config.max_sessions = (int)v;
+            config.max_sessions = (int)v;
         } else if (strcmp(argv[i], "--max-retained") == 0) {
             if (i + 1 >= argc || parse_long_option("--max-retained", argv[++i], 0, 1000000, &v) < 0)
                 return 1;
-            g_config.max_retained = (int)v;
+            config.max_retained = (int)v;
         } else if (strcmp(argv[i], "--max-subscriptions") == 0) {
             if (i + 1 >= argc ||
                 parse_long_option("--max-subscriptions", argv[++i], 0, 1000000, &v) < 0)
                 return 1;
-            g_config.max_subscriptions = (int)v;
+            config.max_subscriptions = (int)v;
         } else if (strcmp(argv[i], "--max-read-buffer") == 0) {
             if (i + 1 >= argc ||
                 parse_long_option("--max-read-buffer", argv[++i], 4096, 64 * 1024 * 1024, &v) < 0)
                 return 1;
-            g_config.max_read_buffer = (size_t)v;
+            config.max_read_buffer = (size_t)v;
         } else if (strcmp(argv[i], "--max-write-buffer") == 0) {
             if (i + 1 >= argc ||
                 parse_long_option("--max-write-buffer", argv[++i], 4096, 64 * 1024 * 1024, &v) < 0)
                 return 1;
-            g_config.max_write_buffer = (size_t)v;
+            config.max_write_buffer = (size_t)v;
         } else if (strcmp(argv[i], "--qos-retry-ms") == 0) {
             if (i + 1 >= argc ||
                 parse_long_option("--qos-retry-ms", argv[++i], 100, 600000, &v) < 0)
                 return 1;
-            g_config.qos_retry = std::chrono::milliseconds{v};
+            config.qos_retry = std::chrono::milliseconds{v};
         } else if (strcmp(argv[i], "--inflight-timeout-ms") == 0) {
             if (i + 1 >= argc ||
                 parse_long_option("--inflight-timeout-ms", argv[++i], 0, 86400000, &v) < 0)
                 return 1;
-            g_config.inflight_timeout = std::chrono::milliseconds{v};
+            config.inflight_timeout = std::chrono::milliseconds{v};
         } else if (strcmp(argv[i], "--max-inflight-retries") == 0) {
             if (i + 1 >= argc ||
                 parse_long_option("--max-inflight-retries", argv[++i], 0, 1000000, &v) < 0)
                 return 1;
-            g_config.max_inflight_retries = (int)v;
+            config.max_inflight_retries = (int)v;
         } else if (strcmp(argv[i], "--session-expiry-ms") == 0) {
             if (i + 1 >= argc ||
                 parse_long_option("--session-expiry-ms", argv[++i], 0, 604800000, &v) < 0)
                 return 1;
-            g_config.session_expiry = std::chrono::milliseconds{v};
+            config.session_expiry = std::chrono::milliseconds{v};
         } else if (strcmp(argv[i], "--stats-interval-ms") == 0) {
             if (i + 1 >= argc ||
                 parse_long_option("--stats-interval-ms", argv[++i], 0, 3600000, &v) < 0)
                 return 1;
-            g_config.stats_interval = std::chrono::milliseconds{v};
+            config.stats_interval = std::chrono::milliseconds{v};
         } else if (strcmp(argv[i], "--username") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "--username requires a value\n");
                 return 1;
             }
-            g_config.auth_username = argv[++i];
+            config.auth_username = argv[++i];
         } else if (strcmp(argv[i], "--password") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "--password requires a value\n");
                 return 1;
             }
-            g_config.auth_password = argv[++i];
+            config.auth_password = argv[++i];
         } else if (strcmp(argv[i], "--tls-cert") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "--tls-cert requires a value\n");
                 return 1;
             }
-            g_config.tls_cert = argv[++i];
+            config.tls_cert = argv[++i];
         } else if (strcmp(argv[i], "--tls-key") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "--tls-key requires a value\n");
                 return 1;
             }
-            g_config.tls_key = argv[++i];
+            config.tls_key = argv[++i];
         } else if (strcmp(argv[i], "--acl-file") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "--acl-file requires a value\n");
                 return 1;
             }
-            g_config.acl_file = argv[++i];
+            config.acl_file = argv[++i];
         } else {
             print_usage(argv[0]);
             return 1;
         }
     }
 
-    if (g_config.auth_password && !g_config.auth_username) {
+    if (config.auth_password && !config.auth_username) {
         fprintf(stderr, "--password requires --username\n");
         return 1;
     }
-    if (g_config.auth_username && strlen(g_config.auth_username) >= MaxUsernameLen) {
+    if (config.auth_username && strlen(config.auth_username) >= MaxUsernameLen) {
         fprintf(stderr, "--username too long\n");
         return 1;
     }
-    if ((g_config.tls_cert && !g_config.tls_key) || (!g_config.tls_cert && g_config.tls_key)) {
+    if ((config.tls_cert && !config.tls_key) || (!config.tls_cert && config.tls_key)) {
         fprintf(stderr, "--tls-cert and --tls-key must be provided together\n");
         return 1;
     }
-    if (connection_tls_init(g_config.tls_cert, g_config.tls_key) < 0)
-        return 1;
-    if (g_config.acl_file && !g_config.auth_username) {
+    if (config.acl_file && !config.auth_username) {
         fprintf(stderr, "warning: ACL enabled without authentication; "
                         "all clients are 'anonymous'\n");
     }
-    if (acl_init(g_config.acl_file) < 0)
-        return 1;
-
-    return edgemq::BrokerServer{}.run(port, state_path);
+    return edgemq::BrokerServer{}.run(port, state_path, config);
 } catch (const std::exception &error) {
     fprintf(stderr, "%s\n", error.what());
     return 1;

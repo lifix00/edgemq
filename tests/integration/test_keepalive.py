@@ -53,3 +53,22 @@ def test_keepalive_timeout_publishes_will(broker_port):
     finally:
         c.close()
         sub.close()
+
+
+def test_partial_publish_does_not_refresh_keepalive(broker_port):
+    client = MQTTClient(port=broker_port, client_id="ka-partial", keep_alive=1)
+    try:
+        client.connect()
+        client.sock.settimeout(0.25)
+        # Advertise 100 bytes but never complete the PUBLISH.
+        client.sock.sendall(b"\x30\x64")
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            try:
+                assert client.sock.recv(1) == b""
+                return
+            except TimeoutError:
+                client.sock.sendall(b"x")
+        raise AssertionError("partial MQTT packets extended the keepalive deadline")
+    finally:
+        client.close()

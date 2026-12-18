@@ -1,196 +1,86 @@
 #include "edgemq/broker/acl.hpp"
 #include "edgemq/broker/subscription.hpp"
 
-#include <ctype.h>
-#include <stdio.h>
-#include <string.h>
-
+#include <algorithm>
+#include <cstdio>
+#include <fstream>
 namespace edgemq {
-
-inline constexpr int ACL_MAX_USERS = 64;
-inline constexpr int ACL_MAX_RULES = 512;
-inline constexpr std::size_t ACL_MAX_NAME = 128;
-inline constexpr unsigned ACL_READ = 1u;
-inline constexpr unsigned ACL_WRITE = 2u;
-
-typedef struct {
-    char name[ACL_MAX_NAME];
-} acl_user_t;
-
-typedef struct {
-    int user;
-    unsigned actions;
-    char filter[MaxFilterLen];
-} acl_rule_t;
-
-static int g_enabled;
-static acl_user_t g_users[ACL_MAX_USERS];
-static int g_user_count;
-static acl_rule_t g_rules[ACL_MAX_RULES];
-static int g_rule_count;
-
-static void acl_reset(void) {
-    g_enabled = 0;
-    g_user_count = 0;
-    g_rule_count = 0;
+namespace {
+constexpr std::string_view whitespace = " \t\r\n\f\v";
+std::string_view trim(std::string_view value) {
+    auto start = value.find_first_not_of(whitespace);
+    if (start == value.npos)
+        return {};
+    return value.substr(start, value.find_last_not_of(whitespace) - start + 1);
 }
-
-static char *trim(char *s) {
-    while (*s && isspace((unsigned char)*s))
-        s++;
-    char *end = s + strlen(s);
-    while (end > s && isspace((unsigned char)end[-1]))
-        *--end = '\0';
-    return s;
-}
-
-static int find_user(const char *name) {
-    for (int i = 0; i < g_user_count; i++) {
-        if (strcmp(g_users[i].name, name) == 0)
-            return i;
+} // namespace
+bool AccessControl::load(const char *path) {
+    if (!path || !*path) {
+        users_.clear();
+        enabled_ = false;
+        return true;
     }
-    return -1;
-}
-
-static int add_user(const char *name) {
-    int idx = find_user(name);
-    if (idx >= 0)
-        return idx;
-    if (g_user_count >= ACL_MAX_USERS)
-        return -1;
-    snprintf(g_users[g_user_count].name, sizeof(g_users[g_user_count].name), "%s", name);
-    return g_user_count++;
-}
-
-static void acl_load_error(const char *path, int line, const char *msg) {
-    fprintf(stderr, "ACL %s:%d: %s\n", path, line, msg);
-}
-
-int acl_init(const char *path) {
-    acl_reset();
-    if (!path || !*path)
-        return 0;
-
-    FILE *f = fopen(path, "r");
-    if (!f) {
-        perror("open ACL file");
-        return -1;
+    std::ifstream file(path);
+    if (!file) {
+        std::perror("open ACL file");
+        return false;
     }
-
-    char line[512];
-    int current_user = -1;
-    int lineno = 0;
-    int ok = 1;
-
-    while (ok && fgets(line, sizeof(line), f)) {
-        lineno++;
-        char *p = trim(line);
-        if (!*p || *p == '#')
+    decltype(users_) users;
+    Rules *current = nullptr;
+    unsigned lineNumber = 0, ruleCount = 0;
+    auto fail = [&](const char *message) {
+        std::fprintf(stderr, "ACL %s:%u: %s\n", path, lineNumber, message);
+        return false;
+    };
+    std::string line;
+    while (std::getline(file, line)) {
+        ++lineNumber;
+        if (line.find('\0') != line.npos)
+            return fail("invalid NUL");
+        auto text = trim(line);
+        if (text.empty() || text.front() == '#')
             continue;
-
-        if (strncmp(p, "user", 4) == 0 && isspace((unsigned char)p[4])) {
-            char *name = trim(p + 4);
-            if (!*name || strlen(name) >= ACL_MAX_NAME) {
-                acl_load_error(path, lineno, "invalid user name");
-                ok = 0;
-                break;
-            }
-            current_user = add_user(name);
-            if (current_user < 0) {
-                acl_load_error(path, lineno, "too many users");
-                ok = 0;
-            }
+        auto command = text.substr(0, text.find_first_of(whitespace));
+        auto arg = trim(text.substr(command.size()));
+        if (command == "user") {
+            if (arg.empty() || arg.size() >= 128)
+                return fail("invalid user name");
+            current = &users[std::string(arg)];
+            if (users.size() > 64)
+                return fail("too many users");
             continue;
         }
-
-        if (strncmp(p, "topic", 5) == 0 && isspace((unsigned char)p[5])) {
-            if (current_user < 0) {
-                acl_load_error(path, lineno, "topic rule before user");
-                ok = 0;
-                break;
-            }
-
-            char *arg = trim(p + 5);
-            unsigned actions = ACL_READ | ACL_WRITE;
-            char *filter = arg;
-
-            if (strncmp(arg, "readwrite", 9) == 0 &&
-                (arg[9] == '\0' || isspace((unsigned char)arg[9]))) {
-                if (arg[9] == '\0') {
-                    acl_load_error(path, lineno, "missing topic filter");
-                    ok = 0;
-                    break;
-                }
-                actions = ACL_READ | ACL_WRITE;
-                filter = trim(arg + 9);
-            } else if (strncmp(arg, "read", 4) == 0 &&
-                       (arg[4] == '\0' || isspace((unsigned char)arg[4]))) {
-                if (arg[4] == '\0') {
-                    acl_load_error(path, lineno, "missing topic filter");
-                    ok = 0;
-                    break;
-                }
-                actions = ACL_READ;
-                filter = trim(arg + 4);
-            } else if (strncmp(arg, "write", 5) == 0 &&
-                       (arg[5] == '\0' || isspace((unsigned char)arg[5]))) {
-                if (arg[5] == '\0') {
-                    acl_load_error(path, lineno, "missing topic filter");
-                    ok = 0;
-                    break;
-                }
-                actions = ACL_WRITE;
-                filter = trim(arg + 5);
-            }
-
-            if (!*filter || strlen(filter) >= MaxFilterLen || !topic_filter_valid(filter)) {
-                acl_load_error(path, lineno, "invalid topic filter");
-                ok = 0;
-                break;
-            }
-            if (g_rule_count >= ACL_MAX_RULES) {
-                acl_load_error(path, lineno, "too many rules");
-                ok = 0;
-                break;
-            }
-
-            acl_rule_t *r = &g_rules[g_rule_count++];
-            r->user = current_user;
-            r->actions = actions;
-            snprintf(r->filter, sizeof(r->filter), "%s", filter);
-            continue;
+        if (command != "topic")
+            return fail("unknown directive");
+        if (!current)
+            return fail("topic rule before user");
+        auto access = arg.substr(0, arg.find_first_of(whitespace));
+        Permission permission = Permission::ReadWrite;
+        if (access == "read" || access == "write" || access == "readwrite") {
+            if (access == "read")
+                permission = Permission::Read;
+            if (access == "write")
+                permission = Permission::Write;
+            arg = trim(arg.substr(access.size()));
         }
-
-        acl_load_error(path, lineno, "unknown directive");
-        ok = 0;
+        if (arg.empty())
+            return fail("missing topic filter");
+        if (arg.size() >= MaxFilterLen || !validTopicFilter(arg))
+            return fail("invalid topic filter");
+        if (++ruleCount > 512)
+            return fail("too many rules");
+        current->push_back({permission, std::string(arg)});
     }
-
-    if (ok && ferror(f)) {
-        perror("read ACL file");
-        ok = 0;
-    }
-    fclose(f);
-
-    if (!ok) {
-        acl_reset();
-        return -1;
-    }
-    g_enabled = 1;
-    return 0;
+    if (!file.eof() || file.bad())
+        return fail("read error");
+    users_.swap(users);
+    enabled_ = true;
+    return true;
 }
-
-void acl_cleanup(void) {
-    acl_reset();
-}
-
-int acl_enabled(void) {
-    return g_enabled;
-}
-
 // 用它判断“一条 ACL filter 是否覆盖客户端请求的 filter”。
 // 例如 rule=sensors/# 覆盖 requested=sensors/+/temp；
 // rule=sensors/+ 不覆盖 requested=sensors/+/temp。
-static int filter_covers(const char *rule, std::string_view requested) {
+static bool covers(std::string_view rule, std::string_view requested) {
     // 空字符串可能是“没有下一层”，也可能是“存在一个空层”（如 "a/" 的第二层）。
     // 用 has_level 区分两者，不能仅凭 std::string_view::empty() 判断。
     struct LevelCursor {
@@ -241,48 +131,26 @@ static int filter_covers(const char *rule, std::string_view requested) {
     }
 }
 
-static int effective_user(const char *username) {
-    const char *name = (username && *username) ? username : "anonymous";
-    int idx = find_user(name);
-    if (idx < 0)
-        idx = find_user("*");
-    return idx;
+const AccessControl::Rules *AccessControl::rulesFor(std::string_view user) const {
+    auto it = users_.find(user.empty() ? "anonymous" : user);
+    if (it == users_.end())
+        it = users_.find("*");
+    return it == users_.end() ? nullptr : &it->second;
 }
-
-int acl_check_publish(const char *username, std::string_view topic) {
-    if (!g_enabled)
-        return 1;
-    if (topic.empty())
-        return 0;
-
-    int user = effective_user(username);
-    if (user < 0)
-        return 0;
-
-    for (int i = 0; i < g_rule_count; i++) {
-        acl_rule_t *r = &g_rules[i];
-        if (r->user == user && (r->actions & ACL_WRITE) && topic_matches(r->filter, topic))
-            return 1;
-    }
-    return 0;
+bool AccessControl::canPublish(std::string_view user, std::string_view topic) const {
+    if (!enabled_)
+        return true;
+    auto rules = rulesFor(user);
+    return rules && !topic.empty() && std::ranges::any_of(*rules, [&](const Rule &rule) {
+               return rule.permission != Permission::Read && topicMatches(rule.filter, topic);
+           });
 }
-
-int acl_check_subscribe(const char *username, std::string_view filter) {
-    if (!g_enabled)
-        return 1;
-    if (filter.empty())
-        return 0;
-
-    int user = effective_user(username);
-    if (user < 0)
-        return 0;
-
-    for (int i = 0; i < g_rule_count; i++) {
-        acl_rule_t *r = &g_rules[i];
-        if (r->user == user && (r->actions & ACL_READ) && filter_covers(r->filter, filter))
-            return 1;
-    }
-    return 0;
+bool AccessControl::canSubscribe(std::string_view user, std::string_view filter) const {
+    if (!enabled_)
+        return true;
+    auto rules = rulesFor(user);
+    return rules && !filter.empty() && std::ranges::any_of(*rules, [&](const Rule &rule) {
+               return rule.permission != Permission::Write && covers(rule.filter, filter);
+           });
 }
-
 } // namespace edgemq
